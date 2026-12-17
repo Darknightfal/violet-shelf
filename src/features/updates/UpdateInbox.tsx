@@ -3,6 +3,7 @@ import { version } from "../../../package.json";
 
 // Add each shipped release at the top. The inbox shows the five newest entries.
 const releases = [
+  { version: "1.0.0", changes: ["The Games page stays in place while a game’s right-click menu is open."] },
   {
     version: "0.9.5", changes: [
       "Fixed playtime tracking across midnight, updated the daily average, and excluded opted-out games from the longest-session stat.",

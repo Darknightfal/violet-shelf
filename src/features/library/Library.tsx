@@ -374,6 +374,13 @@ export function Library(props: LibraryProps) {
   useEffect(() => {
     if (!gameMenu) return;
     const panel = menuPanel.current;
+    const lockScroll = !gameMenu.settings;
+    if (lockScroll) {
+      const results = resultsPanel.current;
+      const rail = recentRail.current;
+      results?.scrollTo({ top: results.scrollTop, behavior: "instant" });
+      rail?.scrollTo({ left: rail.scrollLeft, behavior: "instant" });
+    }
     if (panel) panel.style.top = Math.max(8, Math.min(gameMenu.y, window.innerHeight - panel.offsetHeight - 8)) + "px";
     panel?.querySelector<HTMLButtonElement>("button:not(:disabled)")?.focus({ preventScroll: true });
     function dismiss(event: PointerEvent) {
@@ -383,7 +390,13 @@ export function Library(props: LibraryProps) {
       }
     }
     function escape(event: KeyboardEvent) {
-      if (event.key !== "Escape") return;
+      if (event.key !== "Escape") {
+        if (lockScroll && !panel?.contains(event.target as Node) &&
+          ["ArrowUp", "ArrowDown", "ArrowLeft", "ArrowRight", "PageUp", "PageDown", "Home", "End", " "].includes(event.key)) {
+          event.preventDefault();
+        }
+        return;
+      }
       event.preventDefault();
       setGameMenu(null);
       gameMenu?.anchor.focus({ preventScroll: true });
@@ -392,7 +405,17 @@ export function Library(props: LibraryProps) {
       setGameMenu(null);
     }
     function closeOnScroll(event: Event) {
-      if (!menuPanel.current?.contains(event.target as Node)) setGameMenu(null);
+      if (!lockScroll && !panel?.contains(event.target as Node)) setGameMenu(null);
+    }
+    function blockBackgroundScroll(event: Event) {
+      if (!panel?.contains(event.target as Node)) {
+        event.preventDefault();
+        event.stopPropagation();
+      }
+    }
+    if (lockScroll) {
+      window.addEventListener("wheel", blockBackgroundScroll, { capture: true, passive: false });
+      window.addEventListener("touchmove", blockBackgroundScroll, { capture: true, passive: false });
     }
     window.addEventListener("scroll", closeOnScroll, true);
     window.addEventListener("pointerdown", dismiss);
@@ -403,6 +426,8 @@ export function Library(props: LibraryProps) {
       window.removeEventListener("keydown", escape);
       window.removeEventListener("resize", closeOnResize);
       window.removeEventListener("scroll", closeOnScroll, true);
+      window.removeEventListener("wheel", blockBackgroundScroll, true);
+      window.removeEventListener("touchmove", blockBackgroundScroll, true);
     };
   }, [gameMenu]);
 
@@ -930,10 +955,10 @@ export function Library(props: LibraryProps) {
     }
     previousRunning.current = running;
 
-    if (firstRecentGame !== undefined && pending.delete(firstRecentGame)) {
+    if ((!gameMenu || gameMenu.settings) && firstRecentGame !== undefined && pending.delete(firstRecentGame)) {
       recentRail.current?.scrollTo({ left: 0, behavior: "instant" });
     }
-  }, [firstRecentGame, running]);
+  }, [firstRecentGame, running, gameMenu]);
 
   const menuGames = gameMenu
     ? !gameMenu.settings && selection.includes(gameMenu.game.id) ? selection : [gameMenu.game.id]
@@ -1564,7 +1589,7 @@ export function Library(props: LibraryProps) {
         </div>
       </form>
     </dialog>}
-    {gameMenu && createPortal(<div className="game-context" ref={menuPanel} onMouseLeave={() => {
+    {gameMenu && createPortal(<div className="game-context" data-lock-scroll={!gameMenu.settings ? "" : undefined} ref={menuPanel} onMouseLeave={() => {
       if (!gameMenu.anchor.isConnected) setGameMenu(null);
       setCollectionMenu(null);
     }}
