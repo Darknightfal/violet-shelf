@@ -1,0 +1,40 @@
+{
+  "productName": "NYX Source",
+  "version": "0.9.5",
+  "identifier": "local.nyx.source",
+  "build": {
+    "beforeDevCommand": "npm run dev",
+    "devUrl": "http://127.0.0.1:1420",
+    "beforeBuildCommand": "npm run build",
+    "frontendDist": "../dist"
+  },
+  "app": {
+    "windows": [
+      {
+        "label": "main",
+        "title": "NYX",
+        "visible": false,
+        "backgroundColor": "#090A10",
+        "dragDropEnabled": false,
+        "width": 1100,
+        "height": 720,
+        "minWidth": 640,
+        "minHeight": 450,
+        "decorations": false
+      }
+    ],
+    "security": {
+      "csp": "default-src 'self'; connect-src ipc: http://ipc.localhost; style-src 'self'; img-src 'self' blob:"
+    }
+  },
+  "bundle": {
+    "active": false,
+    "targets": [
+      "nsis",
+      "msi"
+    ],
+    "icon": [
+      "icons/icon.ico"
+    ]
+  }
+}

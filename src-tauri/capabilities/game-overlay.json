@@ -1,0 +1,6 @@
+{
+  "identifier": "game-overlay",
+  "description": "Receives local HUD metrics from NYX",
+  "windows": ["game-overlay"],
+  "permissions": ["core:event:allow-listen", "core:event:allow-unlisten"]
+}
