@@ -1,0 +1,457 @@
+use reqwest::{Client, Response};
+use rusqlite::OptionalExtension;
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+use std::{
+    collections::{BTreeMap, VecDeque}, fs,
+    io::{Read, Seek, Write}, os::windows::fs::MetadataExt,
+    path::{Path, PathBuf}, time::Duration,
+};
+use tauri::{AppHandle, Manager};
+
+type Result<T> = std::result::Result<T, String>;
+const API: &str = "https://api.ficsit.app";
+const FIELDS: &str = "name mod_reference compatibility{EA{state note} EXP{state note}} logo short_description downloads tags{name} authors{user{username}} versions(filter:{limit:12}){id version approved stability game_version dependencies{mod_id condition optional} targets{targetName hash size}}";
+static INSTALL: tauri::async_runtime::Mutex<()> = tauri::async_runtime::Mutex::const_new(());
+
+#[tauri::command]
+pub(crate) async fn mod_profiles(app: AppHandle, data: Option<String>) -> Result<Option<String>> {
+    if data.as_ref().is_some_and(|s| s.len() > 16 * 1024 * 1024 || serde_json::from_str::<Value>(s).is_err()) {
+        return Err("Profile data is invalid or exceeds 16 MiB.".into());
+    }
+    crate::with_database(app, move |db| {
+        db.execute_batch("CREATE TABLE IF NOT EXISTS satisfactory_profiles (id INTEGER PRIMARY KEY, data TEXT NOT NULL)")?;
+        if let Some(data) = data {
+            db.execute("INSERT OR REPLACE INTO satisfactory_profiles VALUES (1, ?1)", [data])?;
+            return Ok(None);
+        }
+        db.query_row("SELECT data FROM satisfactory_profiles WHERE id=1", [], |row| row.get(0)).optional()
+    }).await
+}
+
+fn client() -> Result<Client> {
+    if rustls::crypto::CryptoProvider::get_default().is_none() {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+    }
+    Client::builder().user_agent("NYX/1.1 Satisfactory mod manager")
+        .redirect(reqwest::redirect::Policy::custom(|attempt| {
+            let url = attempt.url();
+            if attempt.previous().len() < 4 && url.scheme() == "https" && url.port().is_none()
+                && matches!(url.host_str(), Some("storage.ficsit.app" | "api.ficsit.app")) {
+                attempt.follow()
+            } else { attempt.stop() }
+        }))
+        .timeout(Duration::from_secs(180)).connect_timeout(Duration::from_secs(10))
+        .build().map_err(|_| "Could not initialise the mod client.".into())
+}
+
+async fn read(mut response: Response, limit: usize) -> Result<Vec<u8>> {
+    if !response.status().is_success() { return Err(format!("ficsit.app returned HTTP {}.", response.status())); }
+    let mut bytes = Vec::new();
+    while let Some(chunk) = response.chunk().await.map_err(|_| "Download interrupted.")? {
+        if bytes.len() + chunk.len() > limit { return Err("Response exceeds the permitted size.".into()); }
+        bytes.extend_from_slice(&chunk);
+    }
+    Ok(bytes)
+}
+
+async fn query(client: &Client, query: String, variables: Value) -> Result<Value> {
+    let response = client.post(format!("{API}/v2/query")).timeout(Duration::from_secs(25))
+        .header("Content-Type", "application/json")
+        .body(json!({"query":query,"variables":variables}).to_string())
+        .send().await.map_err(|_| "Cannot reach ficsit.app. Check your connection.")?;
+    let body: Value = serde_json::from_slice(&read(response, 5_000_000).await?).map_err(|_| "Invalid catalogue response.")?;
+    if body.get("errors").is_some() || !body["data"].is_object() { return Err("The mod catalogue rejected the request.".into()); }
+    Ok(body["data"].clone())
+}
+
+fn valid_id(value: &str) -> bool {
+    !value.is_empty() && value.len() <= 100 && value.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+        && safe_component(value)
+}
+
+#[tauri::command]
+pub(crate) async fn browse_mods(search: String, offset: u32, references: Vec<String>, tag: Option<String>) -> Result<Value> {
+    if search.len() > 300 || offset > 100_000 || references.len() > 24 || !references.iter().all(|s| valid_id(s)) {
+        return Err("Invalid mod search.".into());
+    }
+    let mut filter = json!({"limit":24,"offset":offset,"order_by":"downloads","order":"desc"});
+    if !search.trim().is_empty() && references.is_empty() {
+        let key = search.split_whitespace().collect::<String>().to_ascii_lowercase();
+        match key.as_str() {
+            "satisfactory+" | "satisfactoryplus" | "sf+" | "sfp" | "sfplus" => {
+                filter["references"] = json!(["SatisfactoryPlus"]);
+            }
+            _ => filter["search"] = json!(search.trim()),
+        }
+    }
+    if !references.is_empty() { filter["references"] = json!(references); }
+    if let Some(tag) = tag {
+        if !valid_id(&tag) { return Err("Unknown mod tag.".into()); }
+        filter["tagIDs"] = json!([tag]);
+    }
+    let result = query(&client()?, format!("query($filter:ModFilter!){{getTags(filter:{{limit:100}}){{id name}} getMods(filter:$filter){{count mods{{{FIELDS}}}}}}}"),json!({"filter":filter})).await?;
+    if !result["getMods"]["mods"].is_array() { return Err("No catalogue response.".into()); }
+    Ok(json!({"mods":result["getMods"]["mods"],"count":result["getMods"]["count"],"tags":result["getTags"]}))
+}
+
+#[derive(Serialize)]
+pub(crate) struct Installation {
+    path: PathBuf,
+    build: u64,
+    active: Option<String>,
+    original: bool,
+}
+
+fn locate(app: &AppHandle, source: &str) -> Result<Installation> {
+    let root = match source {
+        "Steam" => crate::read_steam_games()?.into_iter().find(|g| g.id == 526870).and_then(|g| g.installation),
+        "Epic" => crate::epic::installed(&app.path().local_data_dir().map_err(|e| e.to_string())?)?
+            .into_values().find(|g| g.name.eq_ignore_ascii_case("Satisfactory")).map(|g| g.location),
+        _ => None,
+    }.ok_or("Choose an installed copy of Satisfactory.")?;
+    let path = root.join("FactoryGame");
+    if !root.join("FactoryGame.exe").is_file() && !root.join("FactoryGameSteam.exe").is_file()
+        && !root.join("FactoryGameEGS.exe").is_file() { return Err("Satisfactory executable not found.".into()); }
+    check_dir(&path)?;
+    let platform = if source == "Steam" { "Steam" } else { "EGS" };
+    let file = path.join(format!("Binaries/Win64/FactoryGame{platform}-Win64-Shipping.modules"));
+    let modules: Value = serde_json::from_slice(&fs::read(file).map_err(|_| "Could not read the game build.")?).map_err(|_| "Invalid game build.")?;
+    let build = modules["BuildId"].as_str().and_then(|s| s.parse().ok()).ok_or("Unknown game build.")?;
+    let active = marker(&path.join("Mods"));
+    let original = path.join("NYX-Original-Mods").is_dir();
+    Ok(Installation {path, build, active, original})
+}
+
+#[tauri::command]
+pub(crate) async fn mod_installation(app: AppHandle, source: String) -> Result<Installation> {
+    tauri::async_runtime::spawn_blocking(move || locate(&app, &source)).await.map_err(error)?
+}
+
+fn error(e: impl std::fmt::Display) -> String { e.to_string() }
+
+fn marker(path: &Path) -> Option<String> {
+    check_dir(path).ok()?;
+    let file = path.join(".nyx-profile");
+    let metadata = fs::symlink_metadata(&file).ok()?;
+    if !metadata.is_file() || metadata.len() > 100 || metadata.file_attributes() & 0x400 != 0 { return None; }
+    fs::read_to_string(file).ok().filter(|s|valid_id(s))
+}
+
+fn check_dir(path: &Path) -> Result<()> {
+    let meta = fs::symlink_metadata(path).map_err(error)?;
+    if !meta.is_dir() || meta.file_attributes() & 0x400 != 0 { return Err("Unsafe or redirected mod directory.".into()); }
+    Ok(())
+}
+
+fn safe_component(name: &str) -> bool {
+    let stem = name.split('.').next().unwrap_or("").trim().to_uppercase();
+    !name.is_empty() && !name.ends_with(['.', ' ']) && !name.contains([':', '\\', '/', '?', '*', '"', '<', '>', '|'])
+        && !name.chars().any(char::is_control)
+        && !matches!(stem.as_str(), "CON"|"AUX"|"PRN"|"NUL"|"CONIN$"|"CONOUT$")
+        && !(stem.len() == 4 && (stem.starts_with("LPT") || stem.starts_with("COM")) && stem.as_bytes()[3].is_ascii_digit())
+}
+
+fn extract(file: fs::File, directory: &Path, reference: &str, budget: &mut u64) -> Result<()> {
+    let mut archive = zip::ZipArchive::new(file).map_err(error)?;
+    if archive.len() > 15000 { return Err("Mod contains too many files.".into()); }
+    fs::create_dir(directory).map_err(error)?;
+    for index in 0..archive.len() {
+        let entry = archive.by_index(index).map_err(error)?;
+        if entry.is_symlink() || entry.enclosed_name().is_none() ||
+            !entry.name().map_err(error)?.trim_end_matches('/').split('/').all(safe_component) {
+            return Err("Unsafe path in mod archive.".into());
+        }
+        let file = directory.join(entry.name().map_err(error)?.as_ref());
+        if entry.is_dir() { fs::create_dir_all(&file).map_err(error)?; continue }
+        if entry.size() > *budget { return Err("Profile exceeds the 4 GiB extraction limit.".into()); }
+        fs::create_dir_all(file.parent().ok_or("Invalid package path.")?).map_err(error)?;
+        let mut output = fs::File::create_new(file).map_err(error)?;
+        let size = entry.size();
+        let count = std::io::copy(&mut entry.take(size + 1), &mut output).map_err(error)?;
+        if count != size { return Err("Unexpected extracted size.".into()); }
+        *budget -= count;
+    }
+    if !directory.join(format!("{reference}.uplugin")).is_file() { return Err(format!("Missing {reference}.uplugin.")); }
+    Ok(())
+}
+
+#[derive(Deserialize, Clone, Serialize)]
+pub(crate) struct Choice { reference: String, version: String }
+
+fn compatible(rule: &str, build: u64) -> bool {
+    let rule = rule.trim();
+    if rule == "*" { return true; }
+    let digits = rule.trim_start_matches(['<','>','=']).trim();
+    let Ok(number) = digits.parse::<u64>() else { return false };
+    match rule.strip_suffix(digits).unwrap_or("").trim() {
+        ">=" => build >= number, ">" => build > number, "<=" => build <= number,
+        "<" => build < number, "" | "=" => build == number, _ => false,
+    }
+}
+
+fn check_status(item: &Value) -> Result<()> {
+    let status = &item["compatibility"]["EA"];
+    let name = item["name"].as_str().unwrap_or("Unknown mod");
+    match status["state"].as_str() {
+        Some("Works") => Ok(()),
+        Some(state @ ("Broken" | "Damaged")) => Err(format!("{name} is marked {state} on ficsit.app. {} Disable it or wait for an update.",
+            status["note"].as_str().unwrap_or_default())),
+        _ => Err(format!("Could not verify {name} compatibility on ficsit.app.")),
+    }
+}
+
+async fn resolve(client: &Client, choices: Vec<Choice>, build: u64) -> Result<BTreeMap<String, Value>> {
+    let mut queue = VecDeque::new();
+    for choice in choices {
+        if !valid_id(&choice.reference) || semver::Version::parse(&choice.version).is_err() { return Err("Invalid mod selection.".into()); }
+        queue.push_back((choice.reference, format!("={}",choice.version)));
+    }
+    let mut selected: BTreeMap<String, Value> = BTreeMap::new();
+    while let Some((reference, rule)) = queue.pop_front() {
+        let requirement = semver::VersionReq::parse(&rule).map_err(|_|format!("Unsupported requirement for {reference}: {rule}"))?;
+        let matches = |v: &Value| v["version"].as_str().and_then(|s|semver::Version::parse(s).ok()).is_some_and(|v|requirement.matches(&v));
+        if let Some(previous) = selected.get(&reference) {
+            if !matches(previous) { return Err(format!("Conflicting versions for {reference}. Required {rule}.")); }
+            continue;
+        }
+        if !valid_id(&reference) || selected.len() >= 100 { return Err("Invalid dependency or more than 100 packages.".into()); }
+        let data = query(client, format!("{{getModByReference(modReference:\"{reference}\"){{{FIELDS}}}}}"),json!({})).await?;
+        let item = &data["getModByReference"];
+        if item["mod_reference"] != reference { return Err(format!("Unknown mod {reference}.")); }
+        check_status(item)?;
+        let version = item["versions"].as_array().and_then(|versions| versions.iter().find(|v|
+            v["approved"] == true && v["stability"] == "release" && matches(v)
+            && v["game_version"].as_str().is_some_and(|rule| compatible(rule, build))
+            && v["targets"].as_array().is_some_and(|targets| targets.iter().any(|t| t["targetName"] == "Windows"))
+        )).ok_or_else(||format!("No supported Windows release of {reference} ({rule}) for game build {build}."))?;
+        for dependency in version["dependencies"].as_array().ok_or("Missing dependency information.")? {
+            if dependency["optional"] == true { continue; }
+            queue.push_back((dependency["mod_id"].as_str().ok_or("Missing dependency.")?.into(),
+                dependency["condition"].as_str().ok_or("Missing requirement.")?.into()));
+        }
+        selected.insert(reference,version.clone());
+    }
+    if !selected.is_empty() && !selected.contains_key("SML") { return Err("This selection requires Satisfactory Mod Loader.".into()); }
+    Ok(selected)
+}
+
+async fn package(client: &Client, version: &Value, stage: &Path, mut progress: impl FnMut(u64, u64)) -> Result<fs::File> {
+    let target = version["targets"].as_array().and_then(|all| all.iter().find(|t| t["targetName"] == "Windows")).ok_or("No Windows download.")?;
+    let size = target["size"].as_u64().filter(|&n| n > 0 && n <= 1024 * 1024 * 1024).ok_or("Invalid package size or larger than 1 GiB.")?;
+    let id = version["id"].as_str().filter(|s|valid_id(s)).ok_or("Invalid package ID.")?;
+    let mut response = client.get(format!("{API}/v1/version/{id}/Windows/download")).timeout(Duration::from_secs(1800)).send().await.map_err(|_| "Mod download failed.")?;
+    if !response.status().is_success() { return Err(format!("ficsit.app returned HTTP {}.", response.status())); }
+    let mut file = tempfile::tempfile_in(stage).map_err(error)?;
+    let mut digest = Sha256::new();
+    let mut received = 0u64;
+    {
+        let mut output = std::io::BufWriter::with_capacity(256 * 1024, &mut file);
+        while let Some(chunk) = response.chunk().await.map_err(|_| "Download interrupted.")? {
+            received += chunk.len() as u64;
+            if received > size { return Err("Package exceeds its published size.".into()); }
+            digest.update(&chunk);
+            output.write_all(&chunk).map_err(error)?;
+            progress(received, size);
+        }
+        output.flush().map_err(error)?;
+    }
+    if received != size || target["hash"] != digest.finalize().iter().map(|b|format!("{b:02x}")).collect::<String>() {
+        return Err("The downloaded package failed its size or SHA-256 check.".into());
+    }
+    file.rewind().map_err(error)?;
+    Ok(file)
+}
+
+async fn install_packages(client: &Client, selected: BTreeMap<String, Value>, stage: &Path,
+    budget: &mut u64, report: &(impl Fn(&str, u64) + Sync)) -> Result<()> {
+    use futures_util::StreamExt;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    let total = selected.len() as u64;
+    let progress = AtomicU64::new(0);
+    let downloads = futures_util::stream::iter(selected).map(|(reference, version)| {
+        let progress = &progress;
+        async move {
+            let mut previous = 0;
+            let archive = package(client, &version, stage, |received, size| {
+                let units = received * 90 / size;
+                if units > previous {
+                    let delta = units - previous;
+                    let before = progress.fetch_add(delta, Ordering::Relaxed);
+                    if before / total != (before + delta) / total {
+                        report(&format!("Downloading {reference}"), (before + delta) / total);
+                    }
+                    previous = units;
+                }
+            }).await.map_err(|e|format!("{reference}: {e}"))?;
+            Ok::<_,String>((reference,archive))
+        }
+    }).buffer_unordered(3);
+    futures_util::pin_mut!(downloads);
+    let mut done = 0;
+    while let Some(result) = downloads.next().await {
+        let (reference, archive) = result?;
+        done += 1;
+        report(&format!("Applying {reference} · {done} of {total}"),progress.load(Ordering::Relaxed)/total);
+        let target = stage.join(&reference);
+        let mut remaining = *budget;
+        *budget = tauri::async_runtime::spawn_blocking(move || {
+            extract(archive, &target, &reference, &mut remaining).map_err(|e|format!("{reference}: {e}"))?;
+            Ok::<_, String>(remaining)
+        }).await.map_err(error)??;
+        progress.fetch_add(10,Ordering::Relaxed);
+    }
+    Ok(())
+}
+
+fn require_closed() -> Result<()> {
+    let mut system = sysinfo::System::new();
+    system.refresh_processes(sysinfo::ProcessesToUpdate::All, true);
+    if system.processes().values().any(|p| {
+        let name = p.name().to_string_lossy().to_ascii_lowercase();
+        name.starts_with("factorygame") || name.contains("satisfactorymodmanager") || name.contains("satisfactory mod manager")
+    }) { return Err("Close Satisfactory and Satisfactory Mod Manager before switching profiles.".into()); }
+    Ok(())
+}
+
+fn switch(root: &Path, incoming: &Path) -> Result<()> {
+    check_dir(root)?;
+    check_dir(incoming)?;
+    let mods = root.join("Mods");
+    let original = root.join("NYX-Original-Mods");
+    let mut displaced = None;
+    if mods.try_exists().map_err(error)? {
+        check_dir(&mods)?;
+        let destination = if let Some(revision) = marker(&mods) {
+            root.join(format!("NYX-Profile-{revision}"))
+        } else {
+            if incoming == original { return Err("External mods changed. Review Mods and NYX-Original-Mods first.".into()); }
+            original
+        };
+        if destination.try_exists().map_err(error)? {
+            return Err(format!("Existing folder preserved at {}. Review the conflict before switching.",destination.display()));
+        }
+        fs::rename(&mods, &destination).map_err(error)?;
+        displaced = Some(destination);
+    }
+    if let Err(e) = fs::rename(incoming, &mods) {
+        if let Some(old) = displaced { fs::rename(old, &mods).map_err(|_| "Could not restore Mods. The previous folder is preserved beside it.")?; }
+        return Err(error(e));
+    }
+    Ok(())
+}
+
+#[tauri::command]
+pub(crate) async fn apply_mods(app: AppHandle, source: String, profile: String, choices: Vec<Choice>, restore: bool, progress: tauri::ipc::Channel<Value>) -> Result<Installation> {
+    let _guard = INSTALL.try_lock().map_err(|_| "Another profile is being installed.")?;
+    if !valid_id(&profile) || choices.len() > 100 { return Err("Invalid profile.".into()); }
+    let game = locate(&app, &source)?;
+    require_closed()?;
+    let root = &game.path;
+    let cached = root.join(format!("NYX-Profile-{profile}"));
+    let report = |label: &str, percent: u64| {
+        let _ = progress.send(json!({"label":label,"percent":percent}));
+    };
+    if restore {
+        report("Restoring original mods", 0);
+        switch(root, &root.join("NYX-Original-Mods"))?;
+    } else if cached.try_exists().map_err(error)? {
+        if marker(&cached).as_deref() != Some(profile.as_str()) || !cached.join(format!(".nyx-build-{}",game.build)).is_file() {
+            return Err("This saved profile belongs to an older game build. Update or duplicate the profile before applying.".into());
+        }
+        resolve(&client()?, choices, game.build).await?;
+        require_closed()?;
+        report("Activating saved profile", 0);
+        switch(root,&cached)?;
+    } else {
+        let stage = tempfile::Builder::new().prefix("NYX-Staging-").tempdir_in(root).map_err(error)?;
+        let client = client()?;
+        let selected = resolve(&client, choices, game.build).await?;
+        let mut budget = 4_u64 * 1024 * 1024 * 1024;
+        install_packages(&client, selected, stage.path(), &mut budget, &report).await?;
+        fs::write(stage.path().join(format!(".nyx-build-{}",game.build)), []).map_err(error)?;
+        fs::write(stage.path().join(".nyx-profile"), profile).map_err(error)?;
+        require_closed()?;
+        let current = locate(&app, &source)?;
+        if current.path != game.path || current.build != game.build || current.active != game.active {
+            return Err("Installation changed. Refresh and try again.".into());
+        }
+        report("Activating profile", 99);
+        switch(root, stage.path())?;
+    }
+    let installed = locate(&app, &source)?;
+    report("Complete", 100);
+    Ok(installed)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn switches_and_restores_external_mods() {
+        let fixture = tempfile::tempdir().unwrap();
+        let root = fixture.path();
+        fs::create_dir(root.join("Mods")).unwrap();
+        fs::write(root.join("Mods/external"),"preserve").unwrap();
+        let stage = tempfile::tempdir_in(root).unwrap();
+        fs::write(stage.path().join(".nyx-profile"),"demo").unwrap();
+        switch(root, stage.path()).unwrap();
+        switch(root, &root.join("NYX-Original-Mods")).unwrap();
+        assert_eq!(fs::read_to_string(root.join("Mods/external")).unwrap(),"preserve");
+        switch(root,&root.join("NYX-Profile-demo")).unwrap();
+        assert_eq!(marker(&root.join("Mods")).as_deref(),Some("demo"));
+    }
+
+    #[test]
+    fn rejects_unsafe_names_and_unknown_builds() {
+        for state in ["Broken","Damaged","Unknown"] {
+            assert!(check_status(&json!({"compatibility":{"EA":{"state":state}}})).is_err());
+        }
+        assert!(check_status(&json!({"compatibility":{"EA":{"state":"Works"}}})).is_ok());
+        for name in ["..","C:","bad\\name","NUL.txt","a."] { assert!(!safe_component(name)); }
+        assert!(compatible(">=520140",588266));
+        assert!(!compatible(">=600000",588266));
+        assert!(!compatible("unknown",588266));
+    }
+
+    #[test]
+    #[ignore = "Uses the live ficsit.app API and extracts into an isolated temporary folder"]
+    fn catalogue_and_windows_install() {
+        tauri::async_runtime::block_on(async {
+            let page = browse_mods("".into(),0,vec![],None).await.unwrap();
+            assert!(page["count"].as_u64().unwrap() > 0);
+            let tag = page["tags"][0]["id"].as_str().unwrap();
+            browse_mods("".into(),0,vec![],Some(tag.to_string())).await.unwrap();
+            let results = browse_mods("".into(),0,vec!["WristGrapple".into()],None).await.unwrap();
+            let item = results["mods"].as_array().unwrap().iter().find(|m|m["mod_reference"]=="WristGrapple").unwrap();
+            let version = item["versions"][0]["version"].as_str().unwrap();
+            let client = client().unwrap();
+            let mods = resolve(&client,vec![Choice{reference:"WristGrapple".into(),version:version.into()}],588266).await.unwrap();
+            assert!(mods.contains_key("SML"));
+            let fixture = tempfile::tempdir().unwrap();
+            let mut budget = 1024_u64 * 1024 * 1024;
+            install_packages(&client,mods,fixture.path(),&mut budget,&|_,percent|assert!(percent<=100)).await.unwrap();
+            assert!(fixture.path().join("SML/SML.uplugin").is_file());
+        });
+    }
+    #[test]
+    #[ignore = "Live SF+ dependency and Windows package test"]
+    fn sf_plus() {
+        tauri::async_runtime::block_on(async {
+            let page=browse_mods("SF+".into(),0,vec![],None).await.unwrap();
+            let item=&page["mods"][0];
+            assert_eq!(item["mod_reference"], "SatisfactoryPlus");
+            let client=client().unwrap();
+            let result=resolve(&client,vec![Choice{reference:"SatisfactoryPlus".into(),version:item["versions"][0]["version"].as_str().unwrap().into()}],588266).await;
+            if let Err(reason) = check_status(item) {
+                assert_eq!(result.unwrap_err(),reason);
+                return;
+            }
+            let fixture=tempfile::tempdir().unwrap();
+            let mut budget=4_u64*1024*1024*1024;
+            install_packages(&client,result.unwrap(),fixture.path(),&mut budget,&|_,_|{}).await.unwrap();
+        });
+    }
+}

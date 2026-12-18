@@ -556,7 +556,7 @@ impl PlaytimeBackup {
                 BackupGame::Steam(id) => *id > 0,
                 BackupGame::External(key) => key.len() <= 2048 && !key.chars().any(char::is_control)
                     && key.split_once(':').is_some_and(|(source, id)| !id.is_empty() &&
-                        matches!(source, "epic" | "riot" | "xbox" | "ea" | "ubisoft" | "rockstar" | "battlenet" | "standalone")),
+                        matches!(source, "epic" | "riot" | "xbox" | "ea" | "ubisoft" | "rockstar" | "battlenet" | "lunar" | "standalone")),
         };
         matches!(self.version, 1 | 2) && self.len() <= 200_000 && self.sessions.iter().all(|session| {
             valid_game(&session.game) && session.started > 0 && session.ended >= session.started && session.ended <= latest

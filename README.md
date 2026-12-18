@@ -26,7 +26,7 @@ This source build requires no account, activation key, or access to the invite-o
 
 ## Roadmap
 
-Satisfactory mod support is planned for NYX 1.1. It is not part of this version.
+In NYX 1.1, open Mod Manager to create Satisfactory profiles, organise them into categories and browse mods from ficsit.app. Close Satisfactory before applying a profile. NYX keeps the original Mods folder as NYX-Original-Mods and retains previous profile folders alongside it, which uses additional disk space. Only install mods you trust.
 Minecraft mod support is planned for NYX and has no scheduled release version.
 
 ## Licence

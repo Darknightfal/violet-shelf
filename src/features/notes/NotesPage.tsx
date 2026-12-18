@@ -568,7 +568,7 @@ export function NotesPage({ desktop, visible, games, gameFilter, clearGameFilter
         {open ? <>
           <header className="notes-editor-heading">
             <input aria-label="Note title" value={open.content.title} onChange={event => change({ title: event.target.value })}
-              maxLength={120} readOnly={open.trashed} spellCheck={false} />
+              maxLength={120} readOnly={open.trashed} data-note-editor="" spellCheck />
             <span role="status">{open.trashed ? "In Trash" : saveStatus}{saveStatus === "Could not save" && !open.trashed &&
               <button type="button" onClick={() => void flush()}>Retry</button>}</span>
           </header>
@@ -590,7 +590,7 @@ export function NotesPage({ desktop, visible, games, gameFilter, clearGameFilter
             <div className="notes-gutter" aria-hidden="true"><div style={{ top: -scroll }}>
               {lineNumbers.map((_, index) => <div key={index} className="notes-line">{index + 1}</div>)}
             </div></div>
-            <textarea key={open.id} ref={editor} aria-label="Note text" value={open.content.body} readOnly={open.trashed}
+            <textarea data-note-editor="" spellCheck key={open.id} ref={editor} aria-label="Note text" value={open.content.body} readOnly={open.trashed}
               wrap="off" onChange={event => change({ body: event.target.value })}
               onScroll={event => setScroll(event.currentTarget.scrollTop)}
               onBlur={() => { if (dirty.current) void flush(); }} />

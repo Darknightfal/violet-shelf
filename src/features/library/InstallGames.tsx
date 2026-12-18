@@ -33,7 +33,10 @@ export function LauncherSupport() {
           <th scope="row">{client.id === "xbox" ? "Xbox / PC Game Pass" : client.name}</th>
           <td>Detect and launch</td><td>{client.handoff}</td>
           <td>{client.id === "steam" ? <>Uninstall in Steam<br />Owned library sync and achievements (opt-in)</> : <span aria-label="None">—</span>}</td>
-        </tr>)}</tbody>
+        </tr>)}
+          <tr><th scope="row">Lunar Client</th><td>Detect and open Lunar Client</td><td>Choose Minecraft in Lunar</td>
+            <td>Playtime starts when the Minecraft game window opens.</td></tr>
+        </tbody>
       </table>
     </div>
   </section>;

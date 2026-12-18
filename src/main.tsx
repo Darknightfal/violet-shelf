@@ -15,6 +15,7 @@ import { SettingsField } from "./features/settings/SettingsRows";
 import { GeneralSettings, LibrarySettings, type GeneralOptions } from "./features/settings/GeneralLibrarySettings";
 import { OverlayWindow } from "./features/overlay/GameOverlay";
 import { RecentAchievements, useSteamAchievements } from "./features/library/SteamAchievements";
+import { ModManager } from "./features/mods/ModManager";
 import { StatisticsPage } from "./features/statistics/StatisticsPage";
 import { StoragePage } from "./features/storage/StoragePage";
 import { capacity, type Drive } from "./features/storage/storageFormat";
@@ -22,7 +23,7 @@ import { NotesPage } from "./features/notes/NotesPage";
 import { UpdateInbox } from "./features/updates/UpdateInbox";
 import "./styles.css";
 
-const pages = ["Overview", "Games", "Storage", "Statistics", "Activity", "Notes", "Settings", "Information"] as const;
+const pages = ["Overview", "Games", "Mod Manager", "Storage", "Statistics", "Activity", "Notes", "Settings", "Information"] as const;
 type Page = (typeof pages)[number];
 type Snapshot = { drives: Drive[] };
 type LaunchEvent = { timestamp: number; app_id: number; handed_off: boolean };
@@ -33,6 +34,7 @@ const primaryPages = pages.filter((item) => item !== "Settings" && item !== "Inf
 const iconPaths: Record<Page | "Search" | "Menu" | "Notifications", string> = {
   Overview: "M3 3h7v7H3zM14 3h7v7h-7zM3 14h7v7H3zM14 14h7v7h-7z",
   Games: "M7 7h10c2 0 3 2 4 5l1 4c0 2-2 3-4 1l-2-2H8l-2 2c-2 2-4 1-4-1l1-4c1-3 2-5 4-5zM7 10v4m-2-2h4m6-1h.01m3 2h.01",
+  "Mod Manager": "M21 6.5a6 6 0 0 1-7.7 7.2L6 21a2.12 2.12 0 0 1-3-3l7.3-7.3A6 6 0 0 1 17.5 3L14 6.5l.5 3 3 .5L21 6.5Z",
   Storage: "M4 8l2-4h12l2 4 2 6v5H2v-5zm-2 6h20m-16 2h3",
   Statistics: "M4 20v-5m5 5V9m5 11v-7m5 7V5",
   Activity: "M4 5v5h5M4 10a8 8 0 1 1 0 5m8-8v5l3 2",
@@ -226,7 +228,7 @@ function App() {
   function navigate(selected: Page) {
     if (selected === "Notes" || page === "Notes") setNotesVisited(true);
     if (selected === "Notes") setNotesGame(null);
-    if (selected === "Games" && page !== "Games" && desktop && autoDetect) void refreshGames();
+    if ((selected === "Games" || selected === "Mod Manager") && selected !== page && desktop && autoDetect) void refreshGames();
     setActiveTab(selected);
     try {
       localStorage.setItem("nyx.last-tab", selected);
@@ -341,7 +343,7 @@ function App() {
     setStopping(true);
     try {
       await invoke("stop_game", { appId: game.id, force });
-      notify(force ? `Force quit requested for ${game.name}.` : `Close requested for ${game.name}. Check the game for a save prompt.`);
+      if (preferences.notifyStop) notify(force ? `Force quit requested for ${game.name}.` : `Close requested for ${game.name}. Check the game for a save prompt.`);
     } catch (error) {
       notify(String(error));
     } finally {
@@ -391,7 +393,7 @@ function App() {
     setInstallError("");
     try {
       await invoke("install_game", { client: "steam", gameReference: String(installGame.id) });
-      notify("Install request sent to Steam for " + installGame.name + ".");
+      if (preferences.notifyInstall) notify("Install request sent to Steam for " + installGame.name + ".");
       installDialog.current?.close();
     } catch (error) {
       setInstallError(String(error));
@@ -449,6 +451,7 @@ function App() {
     try {
       const logError = await invoke<string | null>("launch_game", { appId });
       if (logError) notify("Launch activity could not be saved.");
+      if (library.some(game => game.id === appId && game.source === "Lunar Client")) return;
       const deadline = Date.now() + 20_000;
       while (Date.now() < deadline) {
         const running = await invoke<number[]>("running_games");
@@ -481,7 +484,7 @@ function App() {
 
   return (
     <div
-      className={`shell${page === "Games" ? " games-shell" : ""}`}
+      className={`shell${page === "Games" || page === "Mod Manager" ? " games-shell" : ""}`}
       data-theme={preferences.theme}
       data-accent={preferences.accent}
       data-density={preferences.density}
@@ -621,7 +624,7 @@ function App() {
         </div>
       </aside>
       <main className={activeTab === null ? "restoring-tab" : page === "Settings" ? "settings-page" : page === "Statistics" ? "statistics-page" : page === "Overview" ? "overview-page" : page === "Notes" ? "notes-workspace" : undefined}>
-        {page !== "Games" && page !== "Notes" && (
+        {page !== "Games" && page !== "Mod Manager" && page !== "Notes" && (
           <div className="workspace-page-heading">
             <h1>{page}</h1>
             <button type="button" aria-label="Search games" title="Search games (Ctrl+K)" onClick={openSearch}>
@@ -788,6 +791,9 @@ function App() {
             {(games.error || system.error || activity.error) && <p role="status">{[games.error, system.error, activity.error].filter(Boolean).join(" · ")}</p>}
           </div>
         )}
+        {page === "Mod Manager" && <ModManager games={library} onResult={(message, failed) => {
+          if (failed ? preferences.notifyModErrors : preferences.notifyMods) notify(message);
+        }} play={id => void play(id)} />}
         {page === "Games" && (
           <Library
             games={games.data?.games ?? null}
@@ -1035,7 +1041,9 @@ function App() {
   );
 }
 
-document.addEventListener("contextmenu", (event) => event.preventDefault());
+document.addEventListener("contextmenu", event => {
+  if (!(event.target instanceof Element && event.target.matches("[data-note-editor]:read-write"))) event.preventDefault();
+});
 document.addEventListener(
   "dragstart",
   (event) => {

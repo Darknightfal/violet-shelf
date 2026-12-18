@@ -21,6 +21,7 @@ pub(crate) struct Entry {
 
 enum Target {
     Shell(String),
+    Lunar(PathBuf),
     Rockstar(PathBuf),
     BattleNet { launcher: PathBuf, code: &'static str },
     Unavailable,
@@ -34,6 +35,8 @@ impl Entry {
     pub(crate) fn launch(&self) -> Result<(), String> {
         match &self.target {
             Target::Shell(uri) => open_shell_target(uri),
+            Target::Lunar(exe) => Command::new(exe).current_dir(&self.location)
+                .spawn().map(|_| ()).map_err(|error| error.to_string()),
             Target::Rockstar(exe) => Command::new(exe)
                 .current_dir(exe.parent().ok_or("Rockstar Launcher folder is unavailable.")?)
                 .arg("-launchTitleInFolder").arg(&self.location)
@@ -612,10 +615,38 @@ pub(crate) struct Scan {
     pub warnings: Vec<String>,
 }
 
+fn lunar_executable(programs: &[Program]) -> Option<PathBuf> {
+    let mut roots = Vec::new();
+    for program in programs.iter().filter(|p| p.name.eq_ignore_ascii_case("Lunar Client")
+        || p.name.eq_ignore_ascii_case("Uninstall Lunar Client")) {
+        if let Some(root) = absolute_dir(&program.location) { roots.push(root); }
+        for value in [&program.icon, &program.uninstaller] {
+            let cleaned = value.trim().trim_start_matches('"').split('"').next()?.split(',').next()?;
+            if let Some(parent) = Path::new(cleaned).parent() { roots.push(parent.to_owned()); }
+        }
+    }
+    for (variable, subpath) in [("LOCALAPPDATA", r"Programs\Lunar Client"), ("LOCALAPPDATA",r"Programs\lunarclient"),
+        ("ProgramFiles","Lunar Client"), ("ProgramFiles(x86)","Lunar Client")] {
+        if let Some(base) = std::env::var_os(variable) { roots.push(PathBuf::from(base).join(subpath)); }
+    }
+    roots.into_iter().filter(|root| root.is_absolute()).map(|root| root.join("Lunar Client.exe")).find(|exe|exe.is_file())
+}
+
+fn add_lunar(entries: &mut BTreeMap<String, Entry>, programs: &[Program]) {
+    let Some(exe) = lunar_executable(programs) else { return };
+    let Some(location) = exe.parent().map(Path::to_owned) else { return };
+    let key = "lunar:minecraft".to_string();
+    entries.insert(key.clone(), Entry {
+        key, name: "Minecraft (Lunar Client)".into(), source: "Lunar Client", location,
+        artwork: Some(exe.clone()), target: Target::Lunar(exe),
+    });
+}
+
 pub(crate) fn scan(include_xbox: bool) -> Scan {
     let programs = installed_programs();
     let mut entries = BTreeMap::new();
     let mut warnings = Vec::new();
+    add_lunar(&mut entries, &programs);
     add_ubisoft(&mut entries, &programs);
     add_ea(&mut entries, &programs);
     add_rockstar(&mut entries, &programs);
@@ -629,6 +660,17 @@ pub(crate) fn scan(include_xbox: bool) -> Scan {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn lunar_custom_location() {
+        let dir = tempfile::tempdir().unwrap();
+        let exe = dir.path().join("Lunar Client.exe");
+        fs::write(&exe, []).unwrap();
+        let record = Program { name:"Uninstall Lunar Client".into(), location:String::new(),
+            icon:format!("\"{}\",0",dir.path().join("uninstallerIcon.ico").display()),
+            publisher:String::new(), id:String::new(), uninstaller:String::new() };
+        assert_eq!(lunar_executable(&[record]), Some(exe));
+    }
 
     #[test]
     fn title_handoffs_build_only_expected_targets() {

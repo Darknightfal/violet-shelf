@@ -22,6 +22,10 @@ export const settings = {
   scale: ["appearance", "Interface scale", "zoom text size accessibility"],
   navigation: ["appearance", "Navigation sidebar", "icons only expand hover navigation labels"],
   hover: ["appearance", "Expanded game hover", "preview card effects"],
+  notifyInstall: ["notifications", "Steam install requests", "game installation"],
+  notifyStop: ["notifications", "Game close and force quit requests", "stop game"],
+  notifyMods: ["notifications", "Profiles applied or restored", "mod manager success"],
+  notifyModErrors: ["notifications", "Profile installation failures", "mod manager errors downloads"],
   unread: ["notifications", "Show unread notification badge", "bell unread alerts"],
 } as const;
 

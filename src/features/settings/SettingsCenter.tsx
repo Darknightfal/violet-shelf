@@ -5,7 +5,7 @@ import { SettingsField, settings, type SettingId } from "./SettingsRows";
 
 export const defaults = {
   theme: "Midnight", customTheme: "#54538a", accent: "Nebula", customAccent: "#8b5cf6", density: "Standard", corners: "Rounded",
-  motion: true, hover: true, contrast: false, unread: true,
+  motion: true, hover: true, contrast: false, unread: true, notifyInstall: true, notifyStop: true, notifyMods: true, notifyModErrors: true,
   startupPage: "Overview", scale: "100%", navigation: "Expand on hover",
 };
 export type Preferences = typeof defaults;
@@ -23,7 +23,7 @@ export function loadPreferences(): Preferences {
     for (const key of Object.keys(choices) as (keyof typeof choices)[]) {
       if (choices[key].includes(saved[key])) result[key] = saved[key];
     }
-    for (const key of ["motion", "contrast", "unread"] as const) {
+    for (const key of ["motion", "contrast", "unread", "notifyInstall", "notifyStop", "notifyMods", "notifyModErrors"] as const) {
       if (typeof saved[key] === "boolean") result[key] = saved[key];
     }
     if (typeof saved.expandedGameHover === "boolean") result.hover = saved.expandedGameHover;
@@ -80,7 +80,7 @@ export function SettingsCenter({ desktop, preferences, change, general, library,
     if (id === highlighted && owner === section) content.current?.querySelector<HTMLElement>(`#setting-${id}`)?.focus();
   }
 
-  const toggle = (key: "hover" | "unread") => <SettingsField id={key}>
+  const toggle = (key: "hover" | "unread" | "notifyInstall" | "notifyStop" | "notifyMods" | "notifyModErrors") => <SettingsField id={key}>
     <input type="checkbox" checked={preferences[key]} onChange={event => change({ [key]: event.target.checked })} />
   </SettingsField>;
   const select = (key: "density" | "corners" | "scale" | "navigation") => <SettingsField id={key}>
@@ -144,7 +144,9 @@ export function SettingsCenter({ desktop, preferences, change, general, library,
           change({ theme, customTheme, accent, customAccent, density, corners, hover, scale, navigation });
         }}>Reset appearance</button></div>
       </section>}
-      {section === "notifications" && <section><h2>Notifications</h2>{toggle("unread")}</section>}
+      {section === "notifications" && <section><h2>Notifications</h2><fieldset className="settings-card"><legend>Notification tray</legend>{toggle("unread")}</fieldset>
+        <fieldset className="settings-card"><legend>Games</legend>{toggle("notifyInstall")}{toggle("notifyStop")}</fieldset>
+        <fieldset className="settings-card"><legend>Mod Manager</legend>{toggle("notifyMods")}{toggle("notifyModErrors")}</fieldset></section>}
     </div>
   </div>;
 }

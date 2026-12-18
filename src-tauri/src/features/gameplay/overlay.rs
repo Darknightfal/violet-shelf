@@ -231,11 +231,11 @@ fn run(app: AppHandle) {
         let config = state.config.lock().map(|config| config.clone()).unwrap_or_default();
         let window = app.get_webview_window(LABEL);
         let overlay = window.as_ref().and_then(|window| window.hwnd().ok()).map(|handle| handle.0 as HWND);
-        let focused = config.settings.enabled.then(foreground).flatten().filter(|&(_, pid)| {
+        let focused = config.settings.enabled.then(foreground).flatten().filter(|&(hwnd, pid)| {
             if let Some((previous, matched, checked)) = verified {
                 if pid == previous && Instant::now().duration_since(checked) < Duration::from_secs(1) { return matched }
             }
-            let matched = executable(pid).and_then(|path| monitor.match_game_window(&path)).is_some();
+            let matched = executable(pid).and_then(|path| monitor.match_game_window(hwnd, &path)).is_some();
             verified = Some((pid, matched, Instant::now()));
             matched
         });

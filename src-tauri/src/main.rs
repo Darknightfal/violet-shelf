@@ -1,6 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod data;
+mod mods;
 mod features;
 use features::{data_location, notes};
 use features::storage::{storage_explorer, cleanup_review, cleanup_actions};
@@ -218,6 +219,8 @@ enum Tab {
     #[default]
     Overview,
     Games,
+    #[serde(rename = "Mod Manager")]
+    ModManager,
     Storage,
     Statistics,
     Activity,
@@ -739,7 +742,7 @@ async fn discover_games(app: AppHandle) -> Result<LibraryScan, String> {
             tracker.enabled.store(options.tracking, Ordering::Relaxed);
         }
         tracker.replace_targets(scan.games.iter().filter_map(|game| {
-            game.installation.clone().map(|path| monitor::Target::new(game.id, path, game.source == "Standalone"))
+            game.installation.clone().map(|path| if game.source == "Lunar Client" { monitor::Target::lunar(game.id, path) } else { monitor::Target::new(game.id, path, game.source == "Standalone") })
         }).collect());
         scan
     }).await.map_err(|error| error.to_string())
@@ -1401,7 +1404,7 @@ fn main() {
         std::process::exit(if valid { 0 } else { 1 });
     }
     let commands: fn(tauri::ipc::Invoke<tauri::Wry>) -> bool = tauri::generate_handler![
-            notes::notebook,
+            mods::mod_profiles, mods::mod_installation, mods::browse_mods, mods::apply_mods, notes::notebook,
             discover_games, launch_game, stop_game, install_game, steam_library_locations, open_steam_api_key_page, steam_sync_account, sync_steam_library, disconnect_steam_library, add_standalone_game, remove_standalone_game, inspect_system,
             steam_achievements_enabled, set_steam_achievements_enabled, steam_achievement_progress, steam_achievement_overview,
             get_auto_detect, set_auto_detect, recent_events, application_data, clear_application_data,

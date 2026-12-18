@@ -10,7 +10,7 @@ export type Game = {
   id: number;
   name: string;
   library: string;
-  source: "Steam" | "Epic" | "Riot" | "Xbox" | "EA" | "Ubisoft" | "Rockstar" | "Battle.net" | "Standalone";
+  source: "Steam" | "Epic" | "Riot" | "Xbox" | "EA" | "Ubisoft" | "Rockstar" | "Battle.net" | "Lunar Client" | "Standalone";
   available: boolean;
   installation: string | null;
   owned?: boolean;
@@ -55,7 +55,7 @@ type LibraryProps = {
   onForceQuit: (game: Game) => void;
 };
 
-function HomeIcon() {
+export function HomeIcon() {
   return <svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor"
     strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
     <path d="m3 10 9-7 9 7M5.5 9v11h5v-6h3v6h5V9" />

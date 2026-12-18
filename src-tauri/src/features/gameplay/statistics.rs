@@ -43,6 +43,7 @@ fn launcher_name(app_id: i64, source: Option<&str>) -> &'static str {
         Some("ea") => "EA app",
         Some("ubisoft") => "Ubisoft Connect",
         Some("rockstar") => "Rockstar Games",
+        Some("lunar") => "Lunar Client",
         Some("battlenet") => "Battle.net",
         Some("standalone") => "Standalone",
         _ => "Unknown",

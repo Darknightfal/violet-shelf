@@ -13,12 +13,17 @@ pub(crate) struct Target {
     path: PathBuf,
     comparable: PathBuf,
     exact: bool,
+    lunar: bool,
 }
 
 impl Target {
     pub fn new(id: i64, path: PathBuf, exact: bool) -> Self {
         let comparable = comparable_path(&path);
-        Self { id, path, comparable, exact }
+        Self { id, path, comparable, exact, lunar: false }
+    }
+
+    pub fn lunar(id: i64, path: PathBuf) -> Self {
+        Self { lunar:true, ..Self::new(id,path,false) }
     }
 }
 
@@ -115,8 +120,8 @@ impl Monitor {
         self.running.lock().map(|running| running.iter().copied().collect()).unwrap_or_default()
     }
 
-    pub(crate) fn match_game_window(&self, executable: &Path) -> Option<i64> {
-        stoppable_game(&self.targets.lock().ok()?, executable)
+    pub(crate) fn match_game_window(&self, window: windows_sys::Win32::Foundation::HWND, executable: &Path) -> Option<i64> {
+        window_game(&self.targets.lock().ok()?, window, executable)
     }
 
     pub(crate) fn has_targets(&self) -> bool {
@@ -173,11 +178,70 @@ impl Monitor {
             system.refresh_processes_specifics(
                 ProcessesToUpdate::All, true, ProcessRefreshKind::nothing().with_exe(UpdateKind::OnlyIfNotSet),
             );
-            system.processes().values()
-                .filter_map(|process| process.exe().and_then(|exe| process_game(&targets, exe)))
-                .collect()
+            let mut running = BTreeSet::new();
+            let mut java = BTreeMap::new();
+            let lunar = targets.iter().find(|target| target.lunar);
+            for process in system.processes().values() {
+                let Some(exe) = process.exe() else { continue };
+                if lunar.is_some() && java_executable(exe) {
+                    java.insert(process.pid().as_u32(),exe);
+                }
+                if let Some(id) = process_game(&targets,exe) { running.insert(id); }
+            }
+            if let Some(target) = lunar {
+                if !java.is_empty() && lunar_running(&java) { running.insert(target.id); }
+            }
+            running
         }).unwrap_or_default()
     }
+}
+
+use windows_sys::Win32::{Foundation::{HWND, LPARAM},UI::WindowsAndMessaging::{
+    EnumWindows, GetClassNameW, GetWindowTextW, GetWindowThreadProcessId, IsWindowVisible,
+}};
+
+fn java_executable(path: &Path) -> bool {
+    path.file_name().and_then(|n|n.to_str()).is_some_and(|name|
+        name.eq_ignore_ascii_case("javaw.exe") || name.eq_ignore_ascii_case("java.exe"))
+}
+
+fn lunar_match(exe: &Path, class: &str, title: &str) -> bool {
+    if !java_executable(exe) || !matches!(class, "GLFW30" | "LWJGL") { return false; }
+    let title = title.to_ascii_lowercase();
+    title.starts_with("lunar client") || (title.starts_with("minecraft") &&
+        comparable_path(exe).to_string_lossy().contains(r"\.lunarclient\jre\"))
+}
+
+fn lunar_window(window: HWND, exe: &Path) -> bool {
+    let mut class = [0u16;64];
+    let mut title = [0u16;160];
+    unsafe {
+        if IsWindowVisible(window) == 0 { return false; }
+        let c = GetClassNameW(window,class.as_mut_ptr(),class.len() as i32).max(0) as usize;
+        let t = GetWindowTextW(window,title.as_mut_ptr(),title.len() as i32).max(0) as usize;
+        lunar_match(exe,&String::from_utf16_lossy(&class[..c]),&String::from_utf16_lossy(&title[..t]))
+    }
+}
+
+fn lunar_running(java: &BTreeMap<u32,&Path>) -> bool {
+    struct Search<'a> { java: &'a BTreeMap<u32,&'a Path>, found: bool }
+    unsafe extern "system" fn visit(window: HWND, param: LPARAM) -> i32 {
+        let search = unsafe { &mut *(param as *mut Search<'_>) };
+        let mut pid = 0;
+        unsafe { GetWindowThreadProcessId(window,&mut pid); }
+        search.found = search.java.get(&pid).is_some_and(|exe|lunar_window(window,exe));
+        i32::from(!search.found)
+    }
+    let mut search = Search { java, found:false };
+    unsafe { EnumWindows(Some(visit), &mut search as *mut Search<'_> as LPARAM); }
+    search.found
+}
+
+fn window_game(targets: &[Target], window: HWND, executable: &Path) -> Option<i64> {
+    if java_executable(executable) && lunar_window(window,executable) {
+        if let Some(target) = targets.iter().find(|t|t.lunar) { return Some(target.id); }
+    }
+    stoppable_game(targets,executable)
 }
 
 fn timestamp() -> i64 {
@@ -188,6 +252,7 @@ fn process_game(targets: &[Target], executable: &Path) -> Option<i64> {
     let filename = executable.file_stem()?.to_str()?.to_ascii_lowercase();
     let comparable = comparable_path(executable);
     targets.iter().find(|game| {
+        if game.lunar || filename == "lunar client" { return false; }
         if game.exact { return comparable == game.comparable }
         if ["crashreport", "crashhandler", "uninstall", "redist", "updater", "bootstrap", "anticheat", "beservice", "helper"]
             .iter().any(|pattern| filename.contains(pattern))
@@ -255,7 +320,7 @@ impl Monitor {
                     return 1;
                 }
                 let executable = PathBuf::from(OsString::from_wide(&path[..length as usize]));
-                if stoppable_game(request.targets, &executable) != Some(request.id) {
+                if window_game(request.targets, window, &executable) != Some(request.id) {
                     return 1;
                 }
                 // Keep the verified process handle open and confirm the window still belongs to it.
@@ -453,6 +518,33 @@ mod tests {
         assert!(data::game_history(&connection, game).unwrap().is_empty());
         drop(connection);
         std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn lunar_window_rules() {
+        let java = Path::new(r"D:\Custom\Java\javaw.exe");
+        let launcher = Path::new(r"D:\Custom\Lunar Client.exe");
+        let targets = [Target::lunar(42,PathBuf::from(r"D:\Custom"))];
+        assert_eq!(process_game(&targets, launcher),None);
+        assert_eq!(process_game(&targets, java),None);
+        assert!(!lunar_match(launcher,"GLFW30","Lunar Client"));
+        assert!(!lunar_match(java,"Chrome_WidgetWin_1","Lunar Client"));
+        assert!(!lunar_match(java,"GLFW30","Minecraft 1.21"));
+        assert!(lunar_match(java,"GLFW30","Lunar Client 26.2"));
+        assert!(lunar_match(Path::new(r"E:\User\.lunarclient\jre\bin\java.exe"),"LWJGL","Minecraft 1.8.9"));
+    }
+
+    #[test]
+    #[ignore = "Requires a running Lunar Client launcher"]
+    fn lunar_live() {
+        let game = crate::launchers::scan(false).entries.remove("lunar:minecraft").unwrap();
+        assert!(game.available());
+        let monitor = Monitor::default();
+        monitor.replace_targets(vec![Target::lunar(42,game.location)]);
+        let mut system = System::new();
+        let running = monitor.detect_running(&mut system);
+        assert!(system.processes().values().any(|p|p.name().eq_ignore_ascii_case("Lunar Client.exe")));
+        assert_eq!(running.contains(&42), std::env::var_os("NYX_TEST_LUNAR_GAME").is_some());
     }
 
     #[test]
