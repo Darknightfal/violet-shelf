@@ -102,6 +102,8 @@ pub(crate) struct Installation {
     build: u64,
     active: Option<String>,
     original: bool,
+    packages: BTreeMap<String,String>,
+    misplaced: Vec<String>,
 }
 
 fn locate(app: &AppHandle, source: &str) -> Result<Installation> {
@@ -121,7 +123,9 @@ fn locate(app: &AppHandle, source: &str) -> Result<Installation> {
     let build = modules["BuildId"].as_str().and_then(|s| s.parse().ok()).ok_or("Unknown game build.")?;
     let active = marker(&path.join("Mods"));
     let original = path.join("NYX-Original-Mods").is_dir();
-    Ok(Installation {path, build, active, original})
+    let packages = if active.is_some() { installed_packages(&path.join("Mods")) } else { BTreeMap::new() };
+    let misplaced = if active.is_some() { misplaced_features(&path.join("Mods")) } else { Vec::new() };
+    Ok(Installation {path, build, active, original, packages, misplaced})
 }
 
 #[tauri::command]
@@ -130,6 +134,72 @@ pub(crate) async fn mod_installation(app: AppHandle, source: String) -> Result<I
 }
 
 fn error(e: impl std::fmt::Display) -> String { e.to_string() }
+
+fn descriptors(root: &Path) -> BTreeMap<String,Value> {
+    let mut packages = BTreeMap::new();
+    if check_dir(root).is_err() { return packages; }
+    let Ok(entries) = fs::read_dir(root) else { return packages };
+    for entry in entries.flatten() {
+        let Ok(name) = entry.file_name().into_string() else { continue };
+        if !valid_id(&name) || name.eq_ignore_ascii_case("GameFeatures") || check_dir(&entry.path()).is_err() { continue; }
+        let file = entry.path().join(format!("{name}.uplugin"));
+        let Ok(meta) = fs::symlink_metadata(&file) else { continue };
+        if !meta.is_file() || meta.len() > 1024*1024 || meta.file_attributes() & 0x400 != 0 { continue; }
+        let Ok(bytes) = fs::read(file) else { continue };
+        let Ok(data) = serde_json::from_slice::<Value>(bytes.strip_prefix(&[0xef,0xbb,0xbf]).unwrap_or(&bytes)) else { continue };
+        packages.insert(name,data);
+    }
+    packages
+}
+
+fn installed_packages(root:&Path) -> BTreeMap<String,String> {
+    let mut packages = BTreeMap::new();
+    for (folder,feature) in [(root.to_path_buf(),false),(root.join("GameFeatures"),true)] {
+        for (name,data) in descriptors(&folder) {
+            if (data["GameFeature"] == true) == feature {
+                packages.insert(name,data["VersionName"].as_str().unwrap_or("unknown").to_owned());
+            }
+        }
+    }
+    packages
+}
+
+fn misplaced_features(root:&Path) -> Vec<String> {
+    descriptors(root).into_iter().filter(|(_,v)|v["GameFeature"]==true).map(|(name,_)|name).collect()
+}
+
+fn place_features(root:&Path) -> Result<()> {
+    check_dir(root)?;
+    let names = misplaced_features(root);
+    if names.is_empty() { return Ok(()); }
+    let features = root.join("GameFeatures");
+    if !features.try_exists().map_err(error)? { fs::create_dir(&features).map_err(error)?; }
+    check_dir(&features)?;
+    for name in &names {
+        if fs::symlink_metadata(features.join(name)).is_ok() {
+            return Err(format!("Two copies of {name} found. No folders moved."));
+        }
+    }
+    for (index,name) in names.iter().enumerate() {
+        if let Err(e) = fs::rename(root.join(name),features.join(name)) {
+            for moved in names[..index].iter().rev() {
+                fs::rename(features.join(moved),root.join(moved)).map_err(|_|format!("Could not roll back {moved}. Check GameFeatures."))?;
+            }
+            return Err(format!("Could not move {name}: {e}"));
+        }
+    }
+    Ok(())
+}
+
+fn verify_packages(root: &Path, selected: &BTreeMap<String,Value>) -> Result<()> {
+    let installed = installed_packages(root);
+    for name in selected.keys() {
+        if !installed.contains_key(name) {
+            return Err(format!("Missing or invalid package: {name}. Rebuild the profile before playing."));
+        }
+    }
+    Ok(())
+}
 
 fn marker(path: &Path) -> Option<String> {
     check_dir(path).ok()?;
@@ -268,6 +338,7 @@ async fn install_packages(client: &Client, selected: BTreeMap<String, Value>, st
     budget: &mut u64, report: &(impl Fn(&str, u64) + Sync)) -> Result<()> {
     use futures_util::StreamExt;
     use std::sync::atomic::{AtomicU64, Ordering};
+    if selected.keys().any(|name|name.eq_ignore_ascii_case("GameFeatures")) { return Err("Reserved mod directory.".into()); }
     let total = selected.len() as u64;
     let progress = AtomicU64::new(0);
     let downloads = futures_util::stream::iter(selected).map(|(reference, version)| {
@@ -302,7 +373,7 @@ async fn install_packages(client: &Client, selected: BTreeMap<String, Value>, st
         }).await.map_err(error)??;
         progress.fetch_add(10,Ordering::Relaxed);
     }
-    Ok(())
+    place_features(stage)
 }
 
 fn require_closed() -> Result<()> {
@@ -343,6 +414,16 @@ fn switch(root: &Path, incoming: &Path) -> Result<()> {
 }
 
 #[tauri::command]
+pub(crate) async fn repair_mod_layout(app: AppHandle, source:String, profile:String) -> Result<Installation> {
+    let _guard = INSTALL.try_lock().map_err(|_|"Another profile is being installed.")?;
+    let game = locate(&app,&source)?;
+    if game.active.as_deref()!=Some(&profile) { return Err("The active NYX profile changed.".into()); }
+    require_closed()?;
+    place_features(&game.path.join("Mods"))?;
+    locate(&app,&source)
+}
+
+#[tauri::command]
 pub(crate) async fn apply_mods(app: AppHandle, source: String, profile: String, choices: Vec<Choice>, restore: bool, progress: tauri::ipc::Channel<Value>) -> Result<Installation> {
     let _guard = INSTALL.try_lock().map_err(|_| "Another profile is being installed.")?;
     if !valid_id(&profile) || choices.len() > 100 { return Err("Invalid profile.".into()); }
@@ -360,8 +441,10 @@ pub(crate) async fn apply_mods(app: AppHandle, source: String, profile: String, 
         if marker(&cached).as_deref() != Some(profile.as_str()) || !cached.join(format!(".nyx-build-{}",game.build)).is_file() {
             return Err("This saved profile belongs to an older game build. Update or duplicate the profile before applying.".into());
         }
-        resolve(&client()?, choices, game.build).await?;
+        let selected = resolve(&client()?, choices, game.build).await?;
         require_closed()?;
+        place_features(&cached)?;
+        verify_packages(&cached, &selected)?;
         report("Activating saved profile", 0);
         switch(root,&cached)?;
     } else {
@@ -369,7 +452,8 @@ pub(crate) async fn apply_mods(app: AppHandle, source: String, profile: String, 
         let client = client()?;
         let selected = resolve(&client, choices, game.build).await?;
         let mut budget = 4_u64 * 1024 * 1024 * 1024;
-        install_packages(&client, selected, stage.path(), &mut budget, &report).await?;
+        install_packages(&client, selected.clone(), stage.path(), &mut budget, &report).await?;
+        verify_packages(stage.path(), &selected)?;
         fs::write(stage.path().join(format!(".nyx-build-{}",game.build)), []).map_err(error)?;
         fs::write(stage.path().join(".nyx-profile"), profile).map_err(error)?;
         require_closed()?;
@@ -388,6 +472,39 @@ pub(crate) async fn apply_mods(app: AppHandle, source: String, profile: String, 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn feature_layout_preserves_standard_mods_and_refuses_conflicts() {
+        let fixture=tempfile::tempdir().unwrap();
+        let root=fixture.path();
+        for name in ["SS_Mod","Factory_Prop_Mod","SML"] {
+            fs::create_dir(root.join(name)).unwrap();
+            fs::write(root.join(name).join(format!("{name}.uplugin")),json!({"GameFeature":name!="SML","VersionName":"1.0.0"}).to_string()).unwrap();
+        }
+        assert_eq!(misplaced_features(root).len(),2);
+        fs::create_dir_all(root.join("GameFeatures/SS_Mod")).unwrap();
+        assert!(place_features(root).is_err());
+        assert!(root.join("Factory_Prop_Mod").is_dir());
+        fs::remove_dir(root.join("GameFeatures/SS_Mod")).unwrap();
+        place_features(root).unwrap();
+        place_features(root).unwrap();
+        assert!(root.join("GameFeatures/SS_Mod/SS_Mod.uplugin").is_file());
+        assert!(root.join("GameFeatures/Factory_Prop_Mod/Factory_Prop_Mod.uplugin").is_file());
+        assert!(root.join("SML/SML.uplugin").is_file());
+        assert_eq!(installed_packages(root).len(),3);
+    }
+
+    #[test]
+    fn missing_cached_dependencies_block_activation() {
+        let fixture = tempfile::tempdir().unwrap();
+        let root = fixture.path();
+        let selected = BTreeMap::from([("SML".to_owned(),json!({}))]);
+        fs::create_dir(root.join("SML")).unwrap();
+        assert!(verify_packages(root,&selected).is_err());
+        fs::write(root.join("SML/SML.uplugin"),br#"{"VersionName":"3.12.1"}"#).unwrap();
+        assert_eq!(installed_packages(root)["SML"],"3.12.1");
+        verify_packages(root,&selected).unwrap();
+    }
 
     #[test]
     fn switches_and_restores_external_mods() {
@@ -433,7 +550,7 @@ mod tests {
             let fixture = tempfile::tempdir().unwrap();
             let mut budget = 1024_u64 * 1024 * 1024;
             install_packages(&client,mods,fixture.path(),&mut budget,&|_,percent|assert!(percent<=100)).await.unwrap();
-            assert!(fixture.path().join("SML/SML.uplugin").is_file());
+            assert!(installed_packages(fixture.path()).contains_key("SML"));
         });
     }
     #[test]

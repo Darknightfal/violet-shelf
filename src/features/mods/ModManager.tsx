@@ -9,7 +9,7 @@ type Selection = {reference: string; name: string; author: string; version: stri
 type Profile = {id: string; name: string; group: string; picture: string; mods: Selection[]; revision: string; lastPlayed?: number};
 type Group = {id: string; name: string};
 type Library = {groups: Group[]; profiles: Profile[]};
-type Installation = {path: string; build: number; active: string | null; original: boolean};
+type Installation = {misplaced:string[];packages:Record<string,string>;path: string; build: number; active: string | null; original: boolean};
 type Dialog = {title: string; body: ReactNode; action: () => void; button: string};
 const id = () => crypto.randomUUID().replaceAll("-", "");
 const initial: Library = {groups: [{id: "other", name: "Uncategorised"}], profiles: []};
@@ -222,15 +222,15 @@ export function ModManager({games, play, onResult}: {onResult: (message:string, 
   function updateMods(profile: Profile, mods: Selection[]) {
     void change({...profile, revision:id(), mods});
   }
-  function confirmApply(profile: Profile, restore = false) {
+  function confirmApply(profile: Profile, restore = false, rebuild = false) {
     if (!game || !gameInfo) return;
     const choices = profile.mods.filter(m => m.enabled).map(({reference, version}) => ({reference, version}));
     setDialog({
-      title: restore ? "Restore original mods?" : "Apply " + profile.name + "?",
+      title: rebuild ? "Rebuild "+profile.name+"?" : restore ? "Restore original mods?" : "Apply " + profile.name + "?",
       body: <><p>{restore ? "Restore the Mods folder saved before NYX took over." :
-        choices.length ? "Download and install " + choices.length + " enabled mods and their required dependencies, including Satisfactory Mod Loader. Mods can run code on your PC." : "Switch to an empty Mods folder for vanilla play."}</p>
+        choices.length ? "Download and install " + choices.length + " enabled mods and their required dependencies, including Satisfactory Mod Loader. Optional extras are excluded. Mods can run code on your PC." : "Switch to an empty Mods folder for vanilla play."}</p>
         <p>{gameInfo.path}\\Mods</p><p>Close Satisfactory and other mod managers first. NYX keeps the original folder and inactive profile versions beside Mods. Each version uses additional disk space.</p></>,
-      button: restore ? "Restore" : "Apply profile",
+      button: restore ? "Restore" : rebuild ? "Rebuild" : "Apply profile",
       action: async () => {
         setBusy(restore ? "Restoring…" : "Resolving dependencies and installing…");
         setError("");
@@ -238,7 +238,10 @@ export function ModManager({games, play, onResult}: {onResult: (message:string, 
         let active = true;
         progress.onmessage = value => { if (active) setProgress(value); };
         try {
-          setGameInfo(await invoke<Installation>("apply_mods", {source: game.source, profile:profile.revision, choices, restore, progress}));
+          const revision = rebuild ? id() : profile.revision;
+          const installed=await invoke<Installation>("apply_mods", {source: game.source, profile:revision, choices, restore, progress});
+          setGameInfo(installed);
+          if(rebuild && !await change({...profile,revision})) return;
           onResult(restore ? "Original Satisfactory mods restored." : "Applied Satisfactory profile " + profile.name + ".", false);
         } catch (e) {
           setError(String(e));
@@ -319,6 +322,8 @@ export function ModManager({games, play, onResult}: {onResult: (message:string, 
   const hasUpdates = Object.keys(updates).length;
   const blocked=viewing?.mods.filter(m=>m.enabled && issues[m.reference]) ?? [];
   const selectedIsActive = viewing && viewing.revision === active;
+  const repair=selectedIsActive && !!gameInfo?.misplaced?.length;
+  const dependencies=Object.entries(gameInfo?.packages??{}).filter(([name])=>!viewing?.mods.some(m=>m.enabled&&m.reference===name));
   return <div className="library mm">
     <div className="library-toolbar">
       <h1>Mod Manager</h1>
@@ -396,11 +401,21 @@ export function ModManager({games, play, onResult}: {onResult: (message:string, 
             <div className="mm-art"><Picture profile={viewing} game={artGame}/></div>
             <div><h2>{viewing.name}</h2><small>Satisfactory · {viewing.mods.length} mods {selectedIsActive?"· Active":""}</small></div>
             <button onClick={()=>setEditing(viewing)} title="Edit profile">⚙</button>
-            <button className="primary-action" disabled={!gameInfo||checking||!!blocked.length} onClick={()=>{
+            <button className="primary-action" disabled={!gameInfo||checking||!!blocked.length||repair} onClick={()=>{
               if (selectedIsActive && game) { play(game.id); void change({...viewing,lastPlayed:Date.now()}); }
               else confirmApply(viewing);
             }}>{selectedIsActive?"▷ Play":"Apply profile"}</button>
           </div>
+          {repair && game && gameInfo && <div className="mm-line">
+            <span>{gameInfo.misplaced.length} mods need to move into GameFeatures before playing.</span>
+            <button onClick={()=>setDialog({title:"Repair mod folders?",button:"Repair",body:<p>Close Satisfactory and Satisfactory Mod Manager. NYX will move these mods into GameFeatures without downloading them again. {gameInfo.misplaced.join(", ")}</p>,
+              action:async()=>{
+                setBusy("Repairing mod folders…"); setError("");
+                try { setGameInfo(await invoke<Installation>("repair_mod_layout",{source:game.source,profile:viewing.revision})); }
+                catch(e){setError(String(e));}
+                finally{setBusy("");}
+              }})}>Repair folders</button>
+          </div>}
           {checking && <small role="status">Checking mod compatibility…</small>}
           {!!blocked.length && <p role="alert">{blocked[0].name} · {issues[blocked[0].reference]}. Disable affected mods or update them before applying or playing.</p>}
           <div className="mm-tabs"><button aria-pressed={!browse} onClick={()=>open(viewing)}>Profile mods ({viewing.mods.length})</button>
@@ -448,6 +463,14 @@ export function ModManager({games, play, onResult}: {onResult: (message:string, 
                 <button title="Remove mod" onClick={()=>setDialog({title:"Remove "+m.name+"?",body:"Remove this mod from "+viewing.name+"?",button:"Remove",action:()=>updateMods(viewing,viewing.mods.filter(x=>x!==m))})}>×</button>
               </div>)}
             </div>}
+            {selectedIsActive && dependencies.length>0 && <section className="mm-deps">
+              <h3>Installed dependencies ({dependencies.length})</h3>
+              {dependencies.filter(([name])=>matches(name)).map(([name,version])=><div key={name}>
+                <span>{name==="SML"?"Satisfactory Mod Loader (SML)":name}</span><small>v{version}</small>
+              </div>)}
+            </section>}
+            {!!viewing.mods.length && <div className="mm-line"><small>Missing files? Rebuild downloads enabled mods and required dependencies again. The previous folder is kept.</small>
+              <button disabled={!gameInfo||checking||!!blocked.length} onClick={()=>confirmApply(viewing,false,true)}>Rebuild profile</button></div>}
             {!selectedIsActive && !!viewing.mods.length && <p>Apply profile to install enabled mods and required dependencies.</p>}
           </>}
         </>}

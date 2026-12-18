@@ -96,3 +96,7 @@
 .mm-crop { width:100%; height:auto; border-radius:7px; }
 .mm-dialog label.mm-slider { grid-template-columns:1fr 1.25fr; align-items:center; font-size:13px; }
 .mm-dialog .mm-slider input { width:100%; padding:0; accent-color:var(--nyx-accent); }
+
+.mm-deps { margin:10px 0; background:var(--nyx-surface); padding:10px 14px; border-radius:8px; }
+.mm-deps h3 { margin:0 0 6px; font-size:14px; }
+.mm-deps > div { display:flex; justify-content:space-between; gap:10px; padding:7px 0; border-top:1px solid var(--nyx-border); }

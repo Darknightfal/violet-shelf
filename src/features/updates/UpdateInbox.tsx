@@ -3,6 +3,7 @@ import { version } from "../../../package.json";
 
 // Add each shipped release at the top. The inbox shows the five newest entries.
 const releases = [
+  { version: "1.1.1", changes: ["Fixed Satisfactory mod folders so Structural Solutions, Factory Props and other GameFeature mods load correctly. Added installed dependency details and profile repair options."] },
   { version: "1.1.0", changes: ["Added Satisfactory profiles, custom pictures, sortable categories and mod installation from ficsit.app.", "NYX checks mod compatibility and downloads up to three packages at once.", "Added Lunar Client detection. Minecraft playtime starts when the game window opens.", "Added notification controls and spelling suggestions in Notes."] },
   { version: "1.0.0", changes: ["The Games page stays in place while a game’s right-click menu is open."] },
   {
