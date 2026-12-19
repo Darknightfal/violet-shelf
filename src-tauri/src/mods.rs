@@ -1,4 +1,5 @@
 pub(crate) mod management;
+pub(crate) mod sharing;
 use reqwest::{Client, Response};
 use rusqlite::OptionalExtension;
 use serde::{Deserialize, Serialize};

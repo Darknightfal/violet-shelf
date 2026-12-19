@@ -5,8 +5,12 @@ import "./mods.css";
 
 type Release = {version: string; approved: boolean; stability: string; game_version: string; targets: { targetName: string; size: number }[]};
 type Listing = {compatibility?: {EA?: {state:string;note?:string}}; mod_reference: string; name: string; downloads: number; short_description: string; logo: string; tags: {name: string}[]; authors: {user: {username: string}}[]; versions: Release[]};
-type Selection = {manual?:string;description?:string;reference: string; name: string; author: string; version: string; enabled: boolean; logo: string};
+type Selection = {missing?:boolean;manual?:string;description?:string;reference: string; name: string; author: string; version: string; enabled: boolean; logo: string};
 type Profile = {history?:string[];id: string; name: string; group: string; picture: string; mods: Selection[]; revision: string; lastPlayed?: number};
+type SharedProfile = {
+  format: 1; game: "Satisfactory"; name: string; category: string; picture: string;
+  mods: Omit<Selection,"description"|"logo"|"missing">[];
+};
 type Group = {id: string; name: string};
 type Library = {groups: Group[]; profiles: Profile[]};
 type Installation = {enabled:boolean;disabled:boolean;misplaced:string[];packages:Record<string,string>;path: string; build: number; active: string | null; original: boolean};
@@ -300,6 +304,61 @@ export function ModManager({games, play, onResult}: {onResult: (message:string, 
     finally {setBusy("");}
   }
 
+  function exportProfile(profile:Profile){
+    const shared:SharedProfile={
+      format:1,game:"Satisfactory",name:profile.name,
+      category:library.groups.find(g=>g.id===profile.group)?.name??"Uncategorised",
+      picture:profile.picture,
+      mods:profile.mods.map(({name,author,reference,version,enabled,manual})=>({name,author,reference,version,enabled,manual}))
+    };
+    const local=shared.mods.filter(m=>m.manual);
+    setDialog({title:"Export "+profile.name+"?",body:<>
+      <p>Share the category, profile picture and {shared.mods.length} mod selections with their versions and enabled states.</p>
+      <p>The file contains no mod binaries, saves, playtime or account details.</p>
+      {!!local.length && <p>Send trusted copies of these local archives separately: {local.map(m=>m.name).join(", ")}.</p>}
+    </>,button:"Export profile",action:()=>void run("Exporting profile…",async()=>{
+      if(await invoke<boolean>("export_mod_profile",{profile:shared})){
+        setDialog({title:"Profile exported",body:<p>Send the .nyxprofile file to your friend. They can open it using Import profile in Mod Manager.</p>,button:"Done",action:()=>{}});
+      }
+    })});
+  }
+
+  function importProfile(){
+    void run("Reading profile…",async()=>{
+      const result=await invoke<{profile:SharedProfile;missing:string[]}|null>("import_mod_profile");
+      if(!result)return;
+      const {profile,missing}=result;
+      const existing=library.groups.find(g=>g.name.toLowerCase()===profile.category.toLowerCase());
+      const category=existing??{id:id(),name:profile.category};
+      let name=profile.name.trim();
+      for(let i=2;library.profiles.some(p=>p.name.toLowerCase()===name.toLowerCase());i++){
+        const suffix=" ("+i+")";
+        name=profile.name.slice(0,60-suffix.length).replace(/[\uD800-\uDBFF]$/,"").trimEnd()+suffix;
+      }
+      const copy:Profile={id:id(),revision:id(),name,group:category.id,picture:profile.picture,
+        mods:profile.mods.map(m=>({...m,logo:"",missing:missing.includes(m.reference)}))};
+      setDialog({title:"Import Satisfactory profile?",button:"Import profile",body:<>
+        <div className="mm-share-summary">
+          {copy.picture && <img src={copy.picture} alt=""/>}
+          <div><strong>{name}</strong><small>{category.name} · {copy.mods.length} mods</small></div>
+        </div>
+        <p>Creates a new copy. Nothing is installed until you apply the profile.</p>
+        <div className="mm-share-list">{copy.mods.map(m=><div key={m.reference}>
+          <div>{m.name}<small>{m.reference} · v{m.version}{m.manual?" · Local":""}</small></div>
+          <span>{m.enabled?"Enabled":"Disabled"}</span>
+        </div>)}</div>
+        {!!missing.length && <p>Local files needed: {missing.join(", ")}. Use Import mod to supply each trusted archive, or disable those mods.</p>}
+      </>,action:()=>void run("Importing profile…",async()=>{
+        const groups=existing?library.groups:[...library.groups,category];
+        if(await save({groups,profiles:[...library.profiles,copy]})){
+          setCollapsed(ids=>ids.filter(x=>x!==category.id));
+          setFolded(ids=>ids.filter(x=>x!==category.id));
+          open(copy);
+        }
+      })});
+    });
+  }
+
   function toggleMods(){
     if(!game || !gameInfo)return;
     const enable=gameInfo.disabled;
@@ -335,8 +394,8 @@ export function ModManager({games, play, onResult}: {onResult: (message:string, 
         const mod=await invoke<Selection|null>("import_mod");
         if(!mod)return;
         const existing=profile.mods.find(m=>m.reference.toLowerCase()===mod.reference.toLowerCase());
-        const add=()=>updateMods(profile,[...profile.mods.filter(m=>m!==existing),mod]);
-        if(existing)setDialog({title:"Replace "+existing.name+"?",body:<p>Use the imported {mod.name} v{mod.version} in this profile?</p>,button:"Replace",action:()=>void add()});
+        const add=()=>updateMods(profile,existing?profile.mods.map(m=>m===existing?{...mod,enabled:existing.enabled}:m):[...profile.mods,mod]);
+        if(existing)setDialog({title:"Replace "+existing.name+"?",body:<p>{existing.manual && mod.manual!==existing.manual?"This archive differs from the profile fingerprint. ":""}Use the imported {mod.name} v{mod.version} in this profile?</p>,button:"Replace",action:()=>void add()});
         else await add();
       })});
   }
@@ -401,13 +460,15 @@ export function ModManager({games, play, onResult}: {onResult: (message:string, 
   const hasUpdates = Object.keys(updates).length;
   const rows=viewing?.mods.filter(m=>matches(m.name+" "+m.author))??[];
   const allMarked=!!rows.length && rows.every(m=>marked.includes(m.reference));
-  const blocked=viewing?.mods.filter(m=>m.enabled && issues[m.reference]) ?? [];
+  const blocked=viewing?.mods.filter(m=>m.enabled && (m.missing || issues[m.reference])) ?? [];
   const selectedIsActive = viewing && viewing.revision === active;
   const repair=selectedIsActive && !!gameInfo?.misplaced?.length;
   const dependencies=Object.entries(gameInfo?.packages??{}).filter(([name])=>!viewing?.mods.some(m=>m.enabled&&m.reference===name));
   return <div className="library mm">
     <div className="library-toolbar">
       <h1>Mod Manager</h1>
+      {viewing?<button disabled={!!busy} onClick={()=>exportProfile(viewing)}>Export profile</button>:
+        <button disabled={!ready||!!busy} onClick={importProfile}>Import profile</button>}
       {gameInfo && (gameInfo.disabled || gameInfo.active) && <button disabled={!!busy} onClick={toggleMods}>{gameInfo.disabled?"Enable mods":"Disable mods"}</button>}
       {viewing && <button disabled={!!busy} onClick={()=>open()}>‹ Profiles</button>}
       {viewing ? <button disabled={!!busy} className="primary-action" onClick={()=>open(viewing,true)}>＋ Add mods</button> :
@@ -500,7 +561,7 @@ export function ModManager({games, play, onResult}: {onResult: (message:string, 
               }})}>Repair folders</button>
           </div>}
           {checking && <small role="status">Checking mod compatibility…</small>}
-          {!!blocked.length && <p role="alert">{blocked[0].name} · {issues[blocked[0].reference]}. Disable affected mods or update them before applying or playing.</p>}
+          {!!blocked.length && <p role="alert">{blocked[0].name} · {blocked[0].missing?"Use Import mod to supply the missing local archive":issues[blocked[0].reference]}. Disable affected mods or update them before applying or playing.</p>}
           <div className="mm-tabs"><button aria-pressed={!browse} onClick={()=>open(viewing)}>Profile mods ({viewing.mods.length})</button>
             <button aria-pressed={browse} onClick={()=>open(viewing,true)}>Browse mods</button><small>ficsit.app</small></div>
           <div className="mm-line">
@@ -542,7 +603,7 @@ export function ModManager({games, play, onResult}: {onResult: (message:string, 
               <div><label><input type="checkbox" aria-label="Select visible mods" checked={allMarked} disabled={!rows.length} onChange={()=>setMarked(allMarked?marked.filter(id=>!rows.some(m=>m.reference===id)):[...new Set([...marked,...rows.map(m=>m.reference)])])}/> Name</label><b>Action</b><b>Author</b><b>Enabled</b><span/></div>
               {rows.map(m=><div key={m.reference} onClick={e=>{if(!(e.target as Element).closest("button,input,label"))details(m.reference,m.version,m);}}>
                 <div className="mm-line"><input type="checkbox" aria-label={"Select "+m.name} checked={marked.includes(m.reference)} onChange={e=>setMarked(e.target.checked?[...marked,m.reference]:marked.filter(x=>x!==m.reference))}/><Logo url={m.logo} name={m.name}/><div><button className="mm-mod-title" onClick={()=>details(m.reference,m.version,m)}>{m.name}</button><small>v{m.version}</small></div></div>
-                {updates[m.reference]?<button onClick={()=>upgrade(viewing,m.reference)}>Update</button>:<small>{m.manual?"Local":issues[m.reference] || (checked?"Up to date":"Selected")}</small>}
+                {updates[m.reference]?<button onClick={()=>upgrade(viewing,m.reference)}>Update</button>:<small>{m.missing?"File needed":m.manual?"Local":issues[m.reference] || (checked?"Up to date":"Selected")}</small>}
                 <small>{m.author}</small>
                 <input type="checkbox" role="switch" aria-label={"Enable "+m.name} checked={m.enabled} onChange={()=>updateMods(viewing,viewing.mods.map(x=>x===m?{...m,enabled:!x.enabled}:x))}/>
                 <button title="Remove mod" onClick={()=>setDialog({title:"Remove "+m.name+"?",body:"Remove this mod from "+viewing.name+"?",button:"Remove",action:()=>updateMods(viewing,viewing.mods.filter(x=>x!==m))})}>×</button>
@@ -561,10 +622,11 @@ export function ModManager({games, play, onResult}: {onResult: (message:string, 
         </>}
       </div>
     </div>
-    {menu && <div className="mm-menu" style={{left:Math.min(menu.x,window.innerWidth-210),top:Math.min(menu.y,window.innerHeight-220)}} onClick={()=>setMenu(undefined)}>
+    {menu && <div className="mm-menu" style={{left:Math.min(menu.x,window.innerWidth-210),top:Math.min(menu.y,window.innerHeight-248)}} onClick={()=>setMenu(undefined)}>
       {targetProfile && <>
         <button onClick={()=>open(targetProfile)}>Open profile</button>
         <button onClick={()=>setEditing(targetProfile)}>Edit profile</button>
+        <button onClick={()=>exportProfile(targetProfile)}>Export profile</button>
         <button onClick={()=>{setEditing(targetProfile);requestAnimationFrame(()=>fileInput.current?.click());}}>Customise artwork</button>
         <button onClick={()=>setEditing({...targetProfile,id:id(),revision:id(),lastPlayed:undefined,name:targetProfile.name+" copy"})}>Duplicate profile</button>
         <button onClick={()=>deleteProfile(targetProfile)}>Delete profile</button>

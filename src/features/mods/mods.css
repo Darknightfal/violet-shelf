@@ -107,3 +107,10 @@
 .mm-table input[type=checkbox]:not([role=switch]) { margin:0; accent-color:var(--nyx-accent); }
 .mm-dialog:has(.mm-description) { width:min(660px,90vw); }
 .mm-description { margin-top:12px; padding:12px; line-height:1.55; white-space:pre-wrap; max-height:45vh; overflow:auto; background:var(--nyx-raised); border-radius:7px; }
+
+.mm-share-summary,.mm-share-list > div { display:flex; align-items:center; gap:12px; padding:8px 0; }
+.mm-share-summary img { width:104px; border-radius:6px; }
+.mm-share-summary small,.mm-share-list small { display:block; color:var(--nyx-muted); }
+.mm-share-list { max-height:34vh; overflow:auto; scrollbar-width:thin; }
+.mm-share-list > div { justify-content:space-between; border-top:1px solid var(--nyx-border); }
+.mm-share-list span { flex:none; font-size:12px; }
