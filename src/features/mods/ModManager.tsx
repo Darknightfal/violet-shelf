@@ -5,11 +5,11 @@ import "./mods.css";
 
 type Release = {version: string; approved: boolean; stability: string; game_version: string; targets: { targetName: string; size: number }[]};
 type Listing = {compatibility?: {EA?: {state:string;note?:string}}; mod_reference: string; name: string; downloads: number; short_description: string; logo: string; tags: {name: string}[]; authors: {user: {username: string}}[]; versions: Release[]};
-type Selection = {reference: string; name: string; author: string; version: string; enabled: boolean; logo: string};
-type Profile = {id: string; name: string; group: string; picture: string; mods: Selection[]; revision: string; lastPlayed?: number};
+type Selection = {manual?:string;description?:string;reference: string; name: string; author: string; version: string; enabled: boolean; logo: string};
+type Profile = {history?:string[];id: string; name: string; group: string; picture: string; mods: Selection[]; revision: string; lastPlayed?: number};
 type Group = {id: string; name: string};
 type Library = {groups: Group[]; profiles: Profile[]};
-type Installation = {misplaced:string[];packages:Record<string,string>;path: string; build: number; active: string | null; original: boolean};
+type Installation = {enabled:boolean;disabled:boolean;misplaced:string[];packages:Record<string,string>;path: string; build: number; active: string | null; original: boolean};
 type Dialog = {title: string; body: ReactNode; action: () => void; button: string};
 const id = () => crypto.randomUUID().replaceAll("-", "");
 const initial: Library = {groups: [{id: "other", name: "Uncategorised"}], profiles: []};
@@ -65,6 +65,7 @@ function Modal({children, close}: {children: ReactNode; close: () => void}) {
 }
 
 export function ModManager({games, play, onResult}: {onResult: (message:string, failed:boolean)=>void; games: Game[]; play: (id: number) => void}) {
+  const [marked,setMarked]=useState<string[]>([]);
   const [library, setLibrary] = useState<Library>(initial);
   const [ready, setReady] = useState(false);
   const [progress, setProgress] = useState<{label:string;percent:number}>();
@@ -103,7 +104,7 @@ export function ModManager({games, play, onResult}: {onResult: (message:string, 
   const installs = games.filter(g => g.installation && (g.id === 526870 || (g.source === "Epic" && g.name.toLowerCase() === "satisfactory")));
   const game = installs.find(item => item.source === source) ?? installs[0];
   const artGame = game ?? artwork;
-  const active = gameInfo?.active;
+  const active = gameInfo?.disabled ? undefined : gameInfo?.active;
   const viewing = selectedProfile;
   const [refresh, setRefresh] = useState(0);
   const [image,setImage]=useState<ImageBitmap>();
@@ -125,7 +126,7 @@ export function ModManager({games, play, onResult}: {onResult: (message:string, 
     setIssues({});
     setChecking(!!viewing?.mods.length);
     if(!viewing?.mods.length) return;
-    const mods=viewing.mods;
+    const mods=viewing.mods.filter(m=>!m.manual);
     const problems: Record<string,string>={};
     async function verify(){
       for(let i=0; i<mods.length && live; i+=24){
@@ -202,12 +203,16 @@ export function ModManager({games, play, onResult}: {onResult: (message:string, 
     finally { setBusy(""); }
   }
   function change(profile: Profile) {
+    const prior=library.profiles.find(p=>p.id===profile.id);
+    if(prior && prior.revision!==profile.revision) profile={...profile,history:[...new Set([...(prior.history??[]),prior.revision])]};
+    if(!prior) profile={...profile,history:[]};
     const profiles = library.profiles.some(p => p.id === profile.id)
       ? library.profiles.map(p => p.id === profile.id ? profile : p)
       : [...library.profiles, profile];
     return save({...library, profiles});
   }
   function open(profile?: Profile, catalogue = false, filter = "") {
+    setMarked([]);
     setSelected(profile?.id ?? "");
     setGroup(filter);
     setBrowse(catalogue);
@@ -220,11 +225,14 @@ export function ModManager({games, play, onResult}: {onResult: (message:string, 
     setError("");
   }
   function updateMods(profile: Profile, mods: Selection[]) {
-    void change({...profile, revision:id(), mods});
+    setMarked([]);
+    setUpdates({});
+    setChecked(false);
+    return change({...profile, revision:id(), mods});
   }
   function confirmApply(profile: Profile, restore = false, rebuild = false) {
     if (!game || !gameInfo) return;
-    const choices = profile.mods.filter(m => m.enabled).map(({reference, version}) => ({reference, version}));
+    const choices = profile.mods.filter(m => m.enabled).map(({reference, version, manual}) => ({reference, version, manual}));
     setDialog({
       title: rebuild ? "Rebuild "+profile.name+"?" : restore ? "Restore original mods?" : "Apply " + profile.name + "?",
       body: <><p>{restore ? "Restore the Mods folder saved before NYX took over." :
@@ -256,8 +264,9 @@ export function ModManager({games, play, onResult}: {onResult: (message:string, 
     setError("");
     const result: Record<string,string> = {};
     try {
-      for (let i=0; i<profile.mods.length; i+=24) {
-        const batch = profile.mods.slice(i,i+24);
+      const remote=profile.mods.filter(m=>!m.manual);
+      for (let i=0; i<remote.length; i+=24) {
+        const batch = remote.slice(i,i+24);
         const response = await query("",0,batch.map(m=>m.reference));
         for (const mod of batch) {
           const item = response.mods.find(m=>m.mod_reference===mod.reference);
@@ -280,6 +289,76 @@ export function ModManager({games, play, onResult}: {onResult: (message:string, 
       return {...m, version};
     });
     void change({...profile,revision:id(),mods}).then(ok => { if (ok) setUpdates(next); });
+  }
+
+  async function run(label:string, action:()=>Promise<void>){
+    if(busy)return;
+    setBusy(label);
+    setError("");
+    try {await action();}
+    catch(e){setError(String(e));}
+    finally {setBusy("");}
+  }
+
+  function toggleMods(){
+    if(!game || !gameInfo)return;
+    const enable=gameInfo.disabled;
+    setDialog({title:enable?"Enable mods?":"Disable mods?",button:enable?"Enable":"Disable",
+      body:<p>Close Satisfactory and other mod managers first. {enable?"Restore this installation’s previous mod folder.":"Play without mods while keeping this profile and its files."}</p>,
+      action:()=>void run("Switching mods…",async()=>{
+        setGameInfo(await invoke<Installation>("toggle_mods",{source:game.source,enable}));
+      })});
+  }
+
+  function deleteProfile(profile:Profile){
+    void run("Checking profile folders…",async()=>{
+      const args={profile:profile.id,sources:[...new Set(installs.map(g=>g.source))]};
+      const paths=await invoke<string[]>("profile_folders",{...args,review:null});
+      setDialog({title:"Delete "+profile.name+"?",button:"Delete profile",body:<>
+        <p>Remove this profile from NYX. This cannot be undone inside NYX.</p>
+        {paths.length?<><p>Close Satisfactory first. These folders will go to the Recycle Bin, including any active copy listed here.</p>
+          {paths.map(p=><p key={p}><code>{p}</code></p>)}</>:<p>No linked folders found in detected installations.</p>}
+        <p>Original mods, imported source archives and unlinked folders are kept.</p></>,
+        action:()=>void run("Removing profile…",async()=>{
+          await invoke("profile_folders",{...args,review:paths});
+          if(await save({...library,profiles:library.profiles.filter(p=>p.id!==profile.id)})){
+            if(selected===profile.id)open();
+            setRefresh(x=>x+1);
+          }
+        })});
+    });
+  }
+
+  function importMod(profile:Profile){
+    setDialog({title:"Import local mod",button:"Choose archive",body:<p>Choose a trusted Windows .smod or .zip with one .uplugin at the archive root. Local mods can run code and are not verified by ficsit.app. NYX keeps a copy in application data. Apply the profile to install it.</p>,
+      action:()=>void run("Reading local mod…",async()=>{
+        const mod=await invoke<Selection|null>("import_mod");
+        if(!mod)return;
+        const existing=profile.mods.find(m=>m.reference.toLowerCase()===mod.reference.toLowerCase());
+        const add=()=>updateMods(profile,[...profile.mods.filter(m=>m!==existing),mod]);
+        if(existing)setDialog({title:"Replace "+existing.name+"?",body:<p>Use the imported {mod.name} v{mod.version} in this profile?</p>,button:"Replace",action:()=>void add()});
+        else await add();
+      })});
+  }
+
+  function details(reference:string,version?:string,local?:Selection){
+    type Info=Omit<Listing,"versions"> & {full_description:string;versions:Array<Release & {dependencies:Array<{mod_id:string;optional:boolean;condition:string}>}>};
+    void run("Loading mod details…",async()=>{
+      const item=local?.manual?null:await invoke<Info>("mod_details",{reference});
+      const release=item?.versions.find(v=>v.version===version)??(!version?item?.versions[0]:undefined);
+      const description=local?.manual?local.description:(item?.full_description||item?.short_description||"")
+        .replace(/<li\b[^>]*>/gi,"• ").replace(/<\/?(?:p|div|li|br|h[1-6])\b[^>]*>/gi,"\n")
+        .replace(/<[^>]+>/g,"").replace(/&nbsp;/gi," ").replace(/&amp;/gi,"&")
+        .replace(/&quot;/gi,'"').replace(/&#39;|&apos;/gi,"'").replace(/&lt;/gi,"<").replace(/&gt;/gi,">")
+        .replace(/\n\s*\n\s*\n/g,"\n\n").trim();
+      setDialog({title:item?.name??local?.name??reference,button:"Done",body:<>
+        <p>{item?author(item):local?.author} · v{version??release?.version??"?"} · {item?item.downloads.toLocaleString()+" downloads":"Local archive"}</p>
+        {item && <small>{item.tags.map(t=>t.name).join(" · ")}</small>}
+        <div className="mm-description">{description||"No description provided."}</div>
+        {release && <p>Game build {release.game_version}</p>}
+        {release?.dependencies.map(dep=><p key={dep.mod_id}>{dep.mod_id} {dep.condition} · {dep.optional?"Optional":"Required"}</p>)}
+        </>,action:()=>{}});
+    });
   }
 
   async function picture(file?: File) {
@@ -320,6 +399,8 @@ export function ModManager({games, play, onResult}: {onResult: (message:string, 
   const targetProfile = menu?.profile;
   const targetGroup = menu?.category;
   const hasUpdates = Object.keys(updates).length;
+  const rows=viewing?.mods.filter(m=>matches(m.name+" "+m.author))??[];
+  const allMarked=!!rows.length && rows.every(m=>marked.includes(m.reference));
   const blocked=viewing?.mods.filter(m=>m.enabled && issues[m.reference]) ?? [];
   const selectedIsActive = viewing && viewing.revision === active;
   const repair=selectedIsActive && !!gameInfo?.misplaced?.length;
@@ -327,8 +408,9 @@ export function ModManager({games, play, onResult}: {onResult: (message:string, 
   return <div className="library mm">
     <div className="library-toolbar">
       <h1>Mod Manager</h1>
-      {viewing && <button onClick={()=>open()}>‹ Profiles</button>}
-      {viewing ? <button className="primary-action" onClick={()=>open(viewing,true)}>＋ Add mods</button> :
+      {gameInfo && (gameInfo.disabled || gameInfo.active) && <button disabled={!!busy} onClick={toggleMods}>{gameInfo.disabled?"Enable mods":"Disable mods"}</button>}
+      {viewing && <button disabled={!!busy} onClick={()=>open()}>‹ Profiles</button>}
+      {viewing ? <button disabled={!!busy} className="primary-action" onClick={()=>open(viewing,true)}>＋ Add mods</button> :
         <button className="primary-action" disabled={!ready || !!busy} onClick={()=>setEditing({id:id(),name:"",group:group||"other",picture:"",mods:[],revision:id()})}>＋ New profile</button>}
     </div>
     {busy && <div role="status" className="mm-progress">
@@ -345,7 +427,7 @@ export function ModManager({games, play, onResult}: {onResult: (message:string, 
         {side && <div className="library-sidebar mm-sidebar">
           <div className="library-home-header">
             <button className="library-home" title="Collapse supported games" onClick={()=>setSide(false)}><HomeIcon/> Supported games</button>
-            <button className="collection-create" aria-label="New category" title="New category" onClick={()=>setCategory({id:id(),name:""})}><svg width="16" height="16" viewBox="0 0 16 16" aria-hidden="true"><path d="M8 2v12M2 8h12" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round"/></svg></button>
+            <button className="collection-create" aria-label="New category" title="New category" onClick={()=>setCategory({id:id(),name:""})}><svg width="8" height="8" viewBox="0 0 16 16" aria-hidden="true"><path d="M8 2v12M2 8h12" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round"/></svg></button>
           </div>
             <input className="library-sidebar-search" placeholder="Find game…" value={gameSearch} onChange={e=>setGameSearch(e.target.value)}/>
             {"satisfactory".includes(gameSearch.toLowerCase()) && <button className="mm-game" onClick={()=>open()}><span className="mm-thumb">{artGame?<Cover game={artGame} desktop thumbnail/>:"S"}</span>Satisfactory <small>{library.profiles.length}</small></button>}
@@ -373,7 +455,8 @@ export function ModManager({games, play, onResult}: {onResult: (message:string, 
               {installs.map(g=><option key={g.id} value={g.source}>{g.source} · {g.installation?.slice(0,2)}</option>)}
             </select> : <small>Install Satisfactory and rescan Games to apply profiles.</small>}
             {gameInfo && <small>Build {gameInfo.build}</small>}
-            {gameInfo?.original && <button onClick={()=>confirmApply(viewing??{id:"",name:"",group:"",picture:"",mods:[],revision:"restore"},true)}>Restore original mods</button>}
+            {gameInfo && <small>{gameInfo.enabled?"Mods enabled":"Mods disabled"}</small>}
+            {gameInfo?.original && !gameInfo.disabled && <button onClick={()=>confirmApply(viewing??{id:"",name:"",group:"",picture:"",mods:[],revision:"restore"},true)}>Restore original mods</button>}
         </div>}
       </div>
       <div className="library-results" key={selected+String(browse)+offset}>
@@ -401,12 +484,12 @@ export function ModManager({games, play, onResult}: {onResult: (message:string, 
             <div className="mm-art"><Picture profile={viewing} game={artGame}/></div>
             <div><h2>{viewing.name}</h2><small>Satisfactory · {viewing.mods.length} mods {selectedIsActive?"· Active":""}</small></div>
             <button onClick={()=>setEditing(viewing)} title="Edit profile">⚙</button>
-            <button className="primary-action" disabled={!gameInfo||checking||!!blocked.length||repair} onClick={()=>{
+            <button className="primary-action" disabled={!gameInfo||gameInfo.disabled||checking||!!blocked.length||repair} onClick={()=>{
               if (selectedIsActive && game) { play(game.id); void change({...viewing,lastPlayed:Date.now()}); }
               else confirmApply(viewing);
             }}>{selectedIsActive?"▷ Play":"Apply profile"}</button>
           </div>
-          {repair && game && gameInfo && <div className="mm-line">
+          {repair && game && gameInfo && !gameInfo.disabled && <div className="mm-line">
             <span>{gameInfo.misplaced.length} mods need to move into GameFeatures before playing.</span>
             <button onClick={()=>setDialog({title:"Repair mod folders?",button:"Repair",body:<p>Close Satisfactory and Satisfactory Mod Manager. NYX will move these mods into GameFeatures without downloading them again. {gameInfo.misplaced.join(", ")}</p>,
               action:async()=>{
@@ -421,7 +504,9 @@ export function ModManager({games, play, onResult}: {onResult: (message:string, 
           <div className="mm-tabs"><button aria-pressed={!browse} onClick={()=>open(viewing)}>Profile mods ({viewing.mods.length})</button>
             <button aria-pressed={browse} onClick={()=>open(viewing,true)}>Browse mods</button><small>ficsit.app</small></div>
           <div className="mm-line">
-            {!browse && <button disabled={!viewing.mods.length} onClick={()=>hasUpdates?upgrade(viewing):void checkUpdates(viewing)}>{hasUpdates?"Update all ("+hasUpdates+")":"Check for updates"}</button>}
+            <button onClick={()=>importMod(viewing)}>Import mod</button>
+            {!browse && !!marked.length && <button onClick={()=>setDialog({title:"Remove "+marked.length+" mods?",body:<p>{viewing.mods.filter(m=>marked.includes(m.reference)).map(m=>m.name).join(", ")}. Apply the profile to update Satisfactory.</p>,button:"Remove selected",action:()=>updateMods(viewing,viewing.mods.filter(m=>!marked.includes(m.reference)))})}>Remove selected ({marked.length})</button>}
+            {!browse && <button disabled={!viewing.mods.some(m=>!m.manual)} onClick={()=>hasUpdates?upgrade(viewing):void checkUpdates(viewing)}>{hasUpdates?"Update all ("+hasUpdates+")":"Check for updates"}</button>}
             <input type="search" placeholder="Search mods…" value={search} onChange={e=>{setSearch(e.target.value);setOffset(0);}}/>
             {browse && <>
               <div className="mm-filter" onBlur={e=>{if(!e.currentTarget.contains(e.relatedTarget as Node | null))e.currentTarget.querySelector("details")!.open=false;}}
@@ -443,8 +528,8 @@ export function ModManager({games, play, onResult}: {onResult: (message:string, 
           <div className="mm-grid mm-browse">{visible?.map(item=>{
               const version=compatible(item,gameInfo?.build);
               const added=viewing.mods.some(m=>m.reference===item.mod_reference);
-              return <article key={item.mod_reference}>
-                <div className="mm-line"><Logo url={item.logo} name={item.name}/><div><b>{item.name}</b><small>by {author(item)}</small></div></div>
+              return <article key={item.mod_reference} onClick={e=>{if(!(e.target as Element).closest("button"))details(item.mod_reference,version?.version);}}>
+                <div className="mm-line"><Logo url={item.logo} name={item.name}/><div><button className="mm-mod-title" onClick={()=>details(item.mod_reference,version?.version)}>{item.name}</button><small>by {author(item)}</small></div></div>
                 <p>{item.short_description}</p>
                 <small>{item.tags.map(t=>t.name).join(" · ")}　{item.downloads.toLocaleString()} downloads</small>
                 <div className="mm-line"><small>{version?"v"+version.version:issue(item)||"No matching Windows release"}</small>
@@ -454,10 +539,10 @@ export function ModManager({games, play, onResult}: {onResult: (message:string, 
           </> : <>
             {!viewing.mods.length && <p>Browse mods to add your first mod, or apply an empty profile to play vanilla.</p>}
             {!!viewing.mods.length && <div className="mm-table">
-              <div><b>Name</b><b>Action</b><b>Author</b><b>Enabled</b><span/></div>
-              {viewing.mods.filter(m=>matches(m.name+" "+m.author)).map(m=><div key={m.reference}>
-                <div className="mm-line"><Logo url={m.logo} name={m.name}/><div>{m.name}<small>v{m.version}</small></div></div>
-                {updates[m.reference]?<button onClick={()=>upgrade(viewing,m.reference)}>Update</button>:<small>{issues[m.reference] || (checked?"Up to date":"Selected")}</small>}
+              <div><label><input type="checkbox" aria-label="Select visible mods" checked={allMarked} disabled={!rows.length} onChange={()=>setMarked(allMarked?marked.filter(id=>!rows.some(m=>m.reference===id)):[...new Set([...marked,...rows.map(m=>m.reference)])])}/> Name</label><b>Action</b><b>Author</b><b>Enabled</b><span/></div>
+              {rows.map(m=><div key={m.reference} onClick={e=>{if(!(e.target as Element).closest("button,input,label"))details(m.reference,m.version,m);}}>
+                <div className="mm-line"><input type="checkbox" aria-label={"Select "+m.name} checked={marked.includes(m.reference)} onChange={e=>setMarked(e.target.checked?[...marked,m.reference]:marked.filter(x=>x!==m.reference))}/><Logo url={m.logo} name={m.name}/><div><button className="mm-mod-title" onClick={()=>details(m.reference,m.version,m)}>{m.name}</button><small>v{m.version}</small></div></div>
+                {updates[m.reference]?<button onClick={()=>upgrade(viewing,m.reference)}>Update</button>:<small>{m.manual?"Local":issues[m.reference] || (checked?"Up to date":"Selected")}</small>}
                 <small>{m.author}</small>
                 <input type="checkbox" role="switch" aria-label={"Enable "+m.name} checked={m.enabled} onChange={()=>updateMods(viewing,viewing.mods.map(x=>x===m?{...m,enabled:!x.enabled}:x))}/>
                 <button title="Remove mod" onClick={()=>setDialog({title:"Remove "+m.name+"?",body:"Remove this mod from "+viewing.name+"?",button:"Remove",action:()=>updateMods(viewing,viewing.mods.filter(x=>x!==m))})}>×</button>
@@ -466,12 +551,12 @@ export function ModManager({games, play, onResult}: {onResult: (message:string, 
             {selectedIsActive && dependencies.length>0 && <section className="mm-deps">
               <h3>Installed dependencies ({dependencies.length})</h3>
               {dependencies.filter(([name])=>matches(name)).map(([name,version])=><div key={name}>
-                <span>{name==="SML"?"Satisfactory Mod Loader (SML)":name}</span><small>v{version}</small>
+                <button className="mm-mod-title" onClick={()=>details(name,version)}>{name==="SML"?"Satisfactory Mod Loader (SML)":name}</button><small>v{version}</small>
               </div>)}
             </section>}
             {!!viewing.mods.length && <div className="mm-line"><small>Missing files? Rebuild downloads enabled mods and required dependencies again. The previous folder is kept.</small>
-              <button disabled={!gameInfo||checking||!!blocked.length} onClick={()=>confirmApply(viewing,false,true)}>Rebuild profile</button></div>}
-            {!selectedIsActive && !!viewing.mods.length && <p>Apply profile to install enabled mods and required dependencies.</p>}
+              <button disabled={!gameInfo||gameInfo.disabled||checking||!!blocked.length} onClick={()=>confirmApply(viewing,false,true)}>Rebuild profile</button></div>}
+            {!selectedIsActive && !gameInfo?.disabled && !!viewing.mods.length && <p>Apply profile to install enabled mods and required dependencies.</p>}
           </>}
         </>}
       </div>
@@ -482,7 +567,7 @@ export function ModManager({games, play, onResult}: {onResult: (message:string, 
         <button onClick={()=>setEditing(targetProfile)}>Edit profile</button>
         <button onClick={()=>{setEditing(targetProfile);requestAnimationFrame(()=>fileInput.current?.click());}}>Customise artwork</button>
         <button onClick={()=>setEditing({...targetProfile,id:id(),revision:id(),lastPlayed:undefined,name:targetProfile.name+" copy"})}>Duplicate profile</button>
-        <button disabled={targetProfile.revision===active} onClick={()=>setDialog({title:"Delete profile?",body:targetProfile.name,button:"Delete",action:()=>void save({...library,profiles:library.profiles.filter(p=>p.id!==targetProfile.id)})})}>Delete profile</button>
+        <button onClick={()=>deleteProfile(targetProfile)}>Delete profile</button>
       </>}
       {targetGroup && <>
         <button disabled={targetGroup.id==="other"} onClick={()=>setCategory(targetGroup)}>Rename category</button>
@@ -526,7 +611,7 @@ export function ModManager({games, play, onResult}: {onResult: (message:string, 
     </form></Modal>}
     {dialog && <Modal close={()=>setDialog(undefined)}>
       <h2>{dialog.title}</h2>{dialog.body}
-      <div className="mm-line"><button onClick={()=>setDialog(undefined)}>Cancel</button><button className="primary-action" onClick={()=>{setDialog(undefined);dialog.action();}}>{dialog.button}</button></div>
+      <div className="mm-line">{dialog.button!=="Done" && <button onClick={()=>setDialog(undefined)}>Cancel</button>}<button className="primary-action" onClick={()=>{setDialog(undefined);dialog.action();}}>{dialog.button}</button></div>
     </Modal>}
   </div>;
 }

@@ -143,6 +143,18 @@ export function Cover({ game, desktop, thumbnail = false }: { game: Game; deskto
 }
 
 export function Library(props: LibraryProps) {
+  const [modStates,setModStates]=useState<Record<number,string>>({});
+  useEffect(()=>{
+    if(!props.desktop) return;
+    let live=true;
+    for(const game of props.games??[]){
+      if(!game.installation || !(game.id===526870 || (game.source==="Epic" && game.name.toLowerCase()==="satisfactory"))) continue;
+      invoke<{enabled:boolean}>("mod_installation",{source:game.source})
+        .then(info=>{if(live)setModStates(old=>({...old,[game.id]:info.enabled?"Mods enabled":"Mods disabled"}));})
+        .catch(()=>{if(live)setModStates(old=>({...old,[game.id]:"Mod status unknown"}));});
+    }
+    return ()=>{live=false;};
+  },[props.desktop,props.games]);
   const { options, changeOptions, profiles, saveProfile, summaries, running, error: toolsError } = useLibraryTools(props.desktop);
   const [query, setQuery] = useState("");
   const [favourites, setFavourites] = useState<number[] | null>(null);
@@ -855,6 +867,7 @@ export function Library(props: LibraryProps) {
             <Cover key={coverVersions[item.id] ?? 0} game={item} desktop={props.desktop} thumbnail={list} />
             {hovered && !list && props.desktop && <CustomArt id={item.id} kind="hover" className="tile-hover-art" />}
             <span className="tile-title">{item.name}</span>
+            {item.installation && modStates[item.id] && <small style={{display:"block",color:"var(--nyx-accent-text)",padding:"0 6px"}}>{modStates[item.id]}</small>}
             <span className="tile-status">
               <span className={status(item) === "Installed" || running.has(item.id) ? "game-status running" : "game-status"}>
                 ● {status(item)}
@@ -1252,7 +1265,7 @@ export function Library(props: LibraryProps) {
           <div className="game-detail-identity">
             <div className="game-detail-heading">
               <h2 ref={detailHeading} tabIndex={-1}>{game.name}</h2>
-              <div className="game-detail-badges">{game.source}
+              <div className="game-detail-badges">{game.source} {modStates[game.id] && <span>{modStates[game.id]}</span>}
                 <span className={status(game) === "Installed" || running.has(game.id) ? "game-status running" : "game-status"}>● {status(game)}</span>
               </div>
             </div>

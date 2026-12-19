@@ -43,32 +43,37 @@ pub(crate) struct Identity {
     volume: u32,
     index: u64,
     stamp: Stamp,
+    directory: bool,
 }
 
-fn open_candidate(path: &Path, deleting: bool) -> io::Result<(File, Identity)> {
+fn open_candidate(path: &Path, deleting: bool, directory: bool) -> io::Result<(File, Identity)> {
     let file = OpenOptions::new()
         .access_mode(FILE_READ_ATTRIBUTES | if deleting { DELETE_ACCESS } else { 0 })
         .share_mode(if deleting { FILE_SHARE_READ } else { FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE })
-        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT).open(path)?;
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT | if directory { FILE_FLAG_BACKUP_SEMANTICS } else { 0 }).open(path)?;
     let metadata = file.metadata()?;
     let mut info = BY_HANDLE_FILE_INFORMATION::default();
     if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) } == 0 { return Err(io::Error::last_os_error()); }
     const SYSTEM: u32 = 0x4;
-    if !metadata.is_file() || skip_attributes(&metadata) || metadata.file_attributes() & SYSTEM != 0 || info.nNumberOfLinks != 1 {
+    if (if directory { deleting || !metadata.is_dir() } else { !metadata.is_file() || info.nNumberOfLinks != 1 }) || skip_attributes(&metadata) || metadata.file_attributes() & SYSTEM != 0 {
         return Err(io::Error::new(io::ErrorKind::PermissionDenied, "Protected, linked, or offline file"));
     }
     let index = (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow);
-    Ok((file, Identity { volume: info.dwVolumeSerialNumber, index, stamp: Stamp::from(&metadata) }))
+    Ok((file, Identity { volume: info.dwVolumeSerialNumber, index, directory, stamp: Stamp::from(&metadata) }))
+}
+
+pub(crate) fn folder_identity(path: &Path) -> io::Result<Identity> {
+    open_candidate(path, false, true).map(|(_, identity)| identity)
 }
 
 pub(crate) fn identify(path: &Path, stamp: Stamp) -> io::Result<Identity> {
-    let (_, identity) = open_candidate(path, false)?;
+    let (_, identity) = open_candidate(path, false, false)?;
     if identity.stamp != stamp { return Err(io::Error::other("File changed after the scan")); }
     Ok(identity)
 }
 
 fn verify(path: &Path, expected: Identity, deleting: bool) -> io::Result<File> {
-    let (file, actual) = open_candidate(path, deleting)?;
+    let (file, actual) = open_candidate(path, deleting, expected.directory)?;
     if actual != expected { return Err(io::Error::other("File changed after review")); }
     Ok(file)
 }

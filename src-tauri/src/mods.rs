@@ -1,3 +1,4 @@
+pub(crate) mod management;
 use reqwest::{Client, Response};
 use rusqlite::OptionalExtension;
 use serde::{Deserialize, Serialize};
@@ -102,6 +103,8 @@ pub(crate) struct Installation {
     build: u64,
     active: Option<String>,
     original: bool,
+    disabled: bool,
+    enabled: bool,
     packages: BTreeMap<String,String>,
     misplaced: Vec<String>,
 }
@@ -121,11 +124,13 @@ fn locate(app: &AppHandle, source: &str) -> Result<Installation> {
     let file = path.join(format!("Binaries/Win64/FactoryGame{platform}-Win64-Shipping.modules"));
     let modules: Value = serde_json::from_slice(&fs::read(file).map_err(|_| "Could not read the game build.")?).map_err(|_| "Invalid game build.")?;
     let build = modules["BuildId"].as_str().and_then(|s| s.parse().ok()).ok_or("Unknown game build.")?;
-    let active = marker(&path.join("Mods"));
+    let (folder,disabled)=management::state(&path);
+    let active = marker(&folder);
     let original = path.join("NYX-Original-Mods").is_dir();
-    let packages = if active.is_some() { installed_packages(&path.join("Mods")) } else { BTreeMap::new() };
-    let misplaced = if active.is_some() { misplaced_features(&path.join("Mods")) } else { Vec::new() };
-    Ok(Installation {path, build, active, original, packages, misplaced})
+    let packages = installed_packages(&folder);
+    let enabled = if disabled { !installed_packages(&path.join("Mods")).is_empty() } else { !packages.is_empty() };
+    let misplaced = if active.is_some() { misplaced_features(&folder) } else { Vec::new() };
+    Ok(Installation {path, build, active, original, packages, misplaced, disabled, enabled})
 }
 
 #[tauri::command]
@@ -248,7 +253,7 @@ fn extract(file: fs::File, directory: &Path, reference: &str, budget: &mut u64) 
 }
 
 #[derive(Deserialize, Clone, Serialize)]
-pub(crate) struct Choice { reference: String, version: String }
+pub(crate) struct Choice { reference: String, version: String, manual: Option<String> }
 
 fn compatible(rule: &str, build: u64) -> bool {
     let rule = rule.trim();
@@ -272,9 +277,38 @@ fn check_status(item: &Value) -> Result<()> {
     }
 }
 
-async fn resolve(client: &Client, choices: Vec<Choice>, build: u64) -> Result<BTreeMap<String, Value>> {
+#[cfg(test)]
+async fn resolve(client:&Client,choices:Vec<Choice>,build:u64)->Result<BTreeMap<String,Value>> {
+    resolve_profile(client,choices,build,Path::new("")).await
+}
+
+async fn resolve_profile(client: &Client, choices: Vec<Choice>, build: u64, storage:&Path) -> Result<BTreeMap<String, Value>> {
     let mut queue = VecDeque::new();
+    let mut local=BTreeMap::new();
     for choice in choices {
+        if let Some(hash)=choice.manual {
+            let mut file=management::local_file(storage,&hash)?;
+            let (reference,data)=management::descriptor(&mut file)?;
+            if reference!=choice.reference || data["VersionName"]!=choice.version {return Err("Local mod metadata changed.".into());}
+            if data["GameVersion"].as_str().is_some_and(|v|!v.is_empty() && !compatible(v,build)){
+                return Err(format!("{reference} does not support build {build}."));
+            }
+            let version=data["SemVersion"].as_str().unwrap_or(&choice.version).to_owned();
+            let mut deps=Vec::new();
+            for plugin in data["Plugins"].as_array().into_iter().flatten() {
+                if plugin["Optional"]==true || plugin["Enabled"]==false {continue;}
+                let Some(name)=plugin["Name"].as_str() else {continue};
+                if let Some(rule)=plugin["SemVersion"].as_str().filter(|v|!v.is_empty()){
+                    deps.push(json!({"mod_id":name,"condition":rule}));
+                }
+            }
+            if reference!="SML" && !deps.iter().any(|d|d["mod_id"]=="SML") {
+                deps.push(json!({"mod_id":"SML","condition":"*"}));
+            }
+            local.insert(reference.clone(),json!({"version":version,"local":hash,"dependencies":deps}));
+            queue.push_back((reference,"*".into()));
+            continue;
+        }
         if !valid_id(&choice.reference) || semver::Version::parse(&choice.version).is_err() { return Err("Invalid mod selection.".into()); }
         queue.push_back((choice.reference, format!("={}",choice.version)));
     }
@@ -287,6 +321,14 @@ async fn resolve(client: &Client, choices: Vec<Choice>, build: u64) -> Result<BT
             continue;
         }
         if !valid_id(&reference) || selected.len() >= 100 { return Err("Invalid dependency or more than 100 packages.".into()); }
+        if let Some(package)=local.get(&reference) {
+            if rule!="*" && !matches(package){return Err(format!("Incompatible local dependency {reference}."));}
+            for dep in package["dependencies"].as_array().unwrap(){
+                queue.push_back((dep["mod_id"].as_str().unwrap().into(),dep["condition"].as_str().unwrap().into()));
+            }
+            selected.insert(reference,package.clone());
+            continue;
+        }
         let data = query(client, format!("{{getModByReference(modReference:\"{reference}\"){{{FIELDS}}}}}"),json!({})).await?;
         let item = &data["getModByReference"];
         if item["mod_reference"] != reference { return Err(format!("Unknown mod {reference}.")); }
@@ -394,6 +436,10 @@ fn switch(root: &Path, incoming: &Path) -> Result<()> {
     let mut displaced = None;
     if mods.try_exists().map_err(error)? {
         check_dir(&mods)?;
+        if original.is_dir() && fs::read_dir(&mods).map_err(error)?.next().is_none() {
+            fs::remove_dir(&mods).map_err(error)?;
+            return fs::rename(incoming,&mods).map_err(error);
+        }
         let destination = if let Some(revision) = marker(&mods) {
             root.join(format!("NYX-Profile-{revision}"))
         } else {
@@ -417,6 +463,7 @@ fn switch(root: &Path, incoming: &Path) -> Result<()> {
 pub(crate) async fn repair_mod_layout(app: AppHandle, source:String, profile:String) -> Result<Installation> {
     let _guard = INSTALL.try_lock().map_err(|_|"Another profile is being installed.")?;
     let game = locate(&app,&source)?;
+    if game.disabled { return Err("Enable mods before repairing.".into()); }
     if game.active.as_deref()!=Some(&profile) { return Err("The active NYX profile changed.".into()); }
     require_closed()?;
     place_features(&game.path.join("Mods"))?;
@@ -429,6 +476,8 @@ pub(crate) async fn apply_mods(app: AppHandle, source: String, profile: String, 
     if !valid_id(&profile) || choices.len() > 100 { return Err("Invalid profile.".into()); }
     let game = locate(&app, &source)?;
     require_closed()?;
+    if game.disabled {return Err("Enable mods before switching profiles.".into());}
+    let storage=management::storage(&app)?;
     let root = &game.path;
     let cached = root.join(format!("NYX-Profile-{profile}"));
     let report = |label: &str, percent: u64| {
@@ -441,7 +490,7 @@ pub(crate) async fn apply_mods(app: AppHandle, source: String, profile: String, 
         if marker(&cached).as_deref() != Some(profile.as_str()) || !cached.join(format!(".nyx-build-{}",game.build)).is_file() {
             return Err("This saved profile belongs to an older game build. Update or duplicate the profile before applying.".into());
         }
-        let selected = resolve(&client()?, choices, game.build).await?;
+        let selected = resolve_profile(&client()?, choices, game.build,&storage).await?;
         require_closed()?;
         place_features(&cached)?;
         verify_packages(&cached, &selected)?;
@@ -450,9 +499,17 @@ pub(crate) async fn apply_mods(app: AppHandle, source: String, profile: String, 
     } else {
         let stage = tempfile::Builder::new().prefix("NYX-Staging-").tempdir_in(root).map_err(error)?;
         let client = client()?;
-        let selected = resolve(&client, choices, game.build).await?;
+        let selected = resolve_profile(&client, choices, game.build,&storage).await?;
         let mut budget = 4_u64 * 1024 * 1024 * 1024;
-        install_packages(&client, selected.clone(), stage.path(), &mut budget, &report).await?;
+        let mut remote=selected.clone();
+        for (reference,version) in &selected {
+            if let Some(hash)=version["local"].as_str() {
+                report(&format!("Applying local mod {reference}"),0);
+                extract(management::local_file(&storage,hash)?,&stage.path().join(reference),reference,&mut budget)?;
+                remote.remove(reference);
+            }
+        }
+        install_packages(&client, remote, stage.path(), &mut budget, &report).await?;
         verify_packages(stage.path(), &selected)?;
         fs::write(stage.path().join(format!(".nyx-build-{}",game.build)), []).map_err(error)?;
         fs::write(stage.path().join(".nyx-profile"), profile).map_err(error)?;
@@ -545,7 +602,7 @@ mod tests {
             let item = results["mods"].as_array().unwrap().iter().find(|m|m["mod_reference"]=="WristGrapple").unwrap();
             let version = item["versions"][0]["version"].as_str().unwrap();
             let client = client().unwrap();
-            let mods = resolve(&client,vec![Choice{reference:"WristGrapple".into(),version:version.into()}],588266).await.unwrap();
+            let mods = resolve(&client,vec![Choice{manual:None,reference:"WristGrapple".into(),version:version.into()}],588266).await.unwrap();
             assert!(mods.contains_key("SML"));
             let fixture = tempfile::tempdir().unwrap();
             let mut budget = 1024_u64 * 1024 * 1024;
@@ -561,7 +618,7 @@ mod tests {
             let item=&page["mods"][0];
             assert_eq!(item["mod_reference"], "SatisfactoryPlus");
             let client=client().unwrap();
-            let result=resolve(&client,vec![Choice{reference:"SatisfactoryPlus".into(),version:item["versions"][0]["version"].as_str().unwrap().into()}],588266).await;
+            let result=resolve(&client,vec![Choice{manual:None,reference:"SatisfactoryPlus".into(),version:item["versions"][0]["version"].as_str().unwrap().into()}],588266).await;
             if let Err(reason) = check_status(item) {
                 assert_eq!(result.unwrap_err(),reason);
                 return;

@@ -100,3 +100,10 @@
 .mm-deps { margin:10px 0; background:var(--nyx-surface); padding:10px 14px; border-radius:8px; }
 .mm-deps h3 { margin:0 0 6px; font-size:14px; }
 .mm-deps > div { display:flex; justify-content:space-between; gap:10px; padding:7px 0; border-top:1px solid var(--nyx-border); }
+
+.mm .mm-mod-title { text-align:left; background:none; padding:0; border:0; font-weight:600; color:inherit; overflow-wrap:anywhere; }
+.mm .mm-mod-title:hover { color:var(--nyx-accent-text); text-decoration:underline; }
+.mm-table > div:not(:first-child):hover { background:var(--nyx-raised); }
+.mm-table input[type=checkbox]:not([role=switch]) { margin:0; accent-color:var(--nyx-accent); }
+.mm-dialog:has(.mm-description) { width:min(660px,90vw); }
+.mm-description { margin-top:12px; padding:12px; line-height:1.55; white-space:pre-wrap; max-height:45vh; overflow:auto; background:var(--nyx-raised); border-radius:7px; }
