@@ -1,9 +1,12 @@
+import { lazy, Suspense } from "react";
 import { useEffect, useRef, useState, type ReactNode } from "react";
 import { Channel, invoke } from "@tauri-apps/api/core";
 import { Cover, HomeIcon, GameBanner, type Game } from "../library/Library";
 import "./mods.css";
 
 type Release = {version: string; approved: boolean; stability: string; game_version: string; targets: { targetName: string; size: number }[]};
+const ModDescription = lazy(() => import("./ModDescription"));
+
 type Listing = {compatibility?: {EA?: {state:string;note?:string}}; mod_reference: string; name: string; downloads: number; short_description: string; logo: string; tags: {name: string}[]; authors: {user: {username: string}}[]; versions: Release[]};
 type Selection = {missing?:boolean;manual?:string;description?:string;reference: string; name: string; author: string; version: string; enabled: boolean; logo: string};
 type Profile = {history?:string[];id: string; name: string; group: string; picture: string; mods: Selection[]; revision: string; lastPlayed?: number};
@@ -405,17 +408,16 @@ export function ModManager({games, play, onResult}: {onResult: (message:string, 
     void run("Loading mod details…",async()=>{
       const item=local?.manual?null:await invoke<Info>("mod_details",{reference});
       const release=item?.versions.find(v=>v.version===version)??(!version?item?.versions[0]:undefined);
-      const description=local?.manual?local.description:(item?.full_description||item?.short_description||"")
-        .replace(/<li\b[^>]*>/gi,"• ").replace(/<\/?(?:p|div|li|br|h[1-6])\b[^>]*>/gi,"\n")
-        .replace(/<[^>]+>/g,"").replace(/&nbsp;/gi," ").replace(/&amp;/gi,"&")
-        .replace(/&quot;/gi,'"').replace(/&#39;|&apos;/gi,"'").replace(/&lt;/gi,"<").replace(/&gt;/gi,">")
-        .replace(/\n\s*\n\s*\n/g,"\n\n").trim();
+      const description=local?.manual?local.description:item?.full_description||item?.short_description;
       setDialog({title:item?.name??local?.name??reference,button:"Done",body:<>
         <p>{item?author(item):local?.author} · v{version??release?.version??"?"} · {item?item.downloads.toLocaleString()+" downloads":"Local archive"}</p>
         {item && <small>{item.tags.map(t=>t.name).join(" · ")}</small>}
-        <div className="mm-description">{description||"No description provided."}</div>
-        {release && <p>Game build {release.game_version}</p>}
-        {release?.dependencies.map(dep=><p key={dep.mod_id}>{dep.mod_id} {dep.condition} · {dep.optional?"Optional":"Required"}</p>)}
+        <div className="mm-description">
+          <Suspense fallback="Loading description…"><ModDescription text={description||""} fallback={item?.short_description}/></Suspense>
+          {release && <hr/>}
+          {release && <p>Game build {release.game_version}</p>}
+          {release?.dependencies.map(dep=><p key={dep.mod_id}>{dep.mod_id} {dep.condition} · {dep.optional?"Optional":"Required"}</p>)}
+        </div>
         </>,action:()=>{}});
     });
   }

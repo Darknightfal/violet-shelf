@@ -105,8 +105,28 @@
 .mm .mm-mod-title:hover { color:var(--nyx-accent-text); text-decoration:underline; }
 .mm-table > div:not(:first-child):hover { background:var(--nyx-raised); }
 .mm-table input[type=checkbox]:not([role=switch]) { margin:0; accent-color:var(--nyx-accent); }
-.mm-dialog:has(.mm-description) { width:min(660px,90vw); }
-.mm-description { margin-top:12px; padding:12px; line-height:1.55; white-space:pre-wrap; max-height:45vh; overflow:auto; background:var(--nyx-raised); border-radius:7px; }
+.mm-dialog:has(.mm-description) { width:min(920px,92vw); height:89vh; max-height:92vh; }
+.mm-dialog[open]:has(.mm-description) { display:flex; flex-direction:column; }
+.mm-description { flex:1; min-height:0; margin-top:12px; padding:6px 20px 18px; line-height:1.6; overflow:auto; scrollbar-width:thin; background:var(--nyx-raised); border-radius:7px; user-select:text; }
+.mm-description :is(h1,h2,h3,h4) { margin:1em 0 .45em; line-height:1.25; }
+.mm-description h1 { font-size:1.65em; }
+.mm-description h2 { font-size:1.35em; }
+.mm-description img { max-width:100%; height:auto; vertical-align:middle; }
+.mm-description a { color:var(--nyx-text); text-decoration:underline; text-decoration-color:var(--nyx-accent); text-underline-offset:3px; cursor:pointer; }
+.mm-description a:hover { color:var(--nyx-accent); }
+.mm-description hr { margin:18px 0; border:0; border-top:1px solid var(--nyx-border); }
+.mm-description blockquote { border-left:3px solid var(--nyx-accent); padding-left:14px; margin:12px 0; }
+.mm-description p { margin:.7em 0; color:inherit; }
+.mm-description :is(ul,ol) { margin:.7em 0; padding-inline-start:1.65em; }
+.mm-description ul { list-style:disc; }
+.mm-description ol { list-style:decimal; }
+.mm-description li { display:list-item; padding:2px 0; border:0; }
+.mm-description li p { margin:0; }
+.mm-description table { width:100%; table-layout:fixed; border-collapse:collapse; margin:14px 0; }
+.mm-description :is(td,th) { padding:8px; border:1px solid var(--nyx-border); vertical-align:top; white-space:normal; overflow-wrap:anywhere; }
+.mm-description th { background:var(--nyx-surface); }
+.mm-description :is(td,th) img { display:block; margin:auto; }
+.mm-description pre { overflow:auto; padding:10px; background:var(--nyx-surface); }
 
 .mm-share-summary,.mm-share-list > div { display:flex; align-items:center; gap:12px; padding:8px 0; }
 .mm-share-summary img { width:104px; border-radius:6px; }

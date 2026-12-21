@@ -3,6 +3,7 @@ import { version } from "../../../package.json";
 
 // Add each shipped release at the top. The inbox shows the five newest entries.
 const releases = [
+  { version: "1.1.5", changes: ["Improved Satisfactory mod search and added formatted descriptions, images and links."] },
   { version: "1.1.4", changes: ["Share Satisfactory mod profiles using Export profile and Import profile in Mod Manager.","Profiles include artwork, category, mod versions and enabled states. Share manual mod archives separately."] },
   { version: "1.1.3", changes: ["Enable or disable Satisfactory mods and see their status in Games.","View mod details, import individual local mods and remove multiple mods at once.","Deleting a profile now offers to recycle its linked mod folders."] },
   { version: "1.1.1", changes: ["Fixed Satisfactory mod folders so Structural Solutions, Factory Props and other GameFeature mods load correctly. Added installed dependency details and profile repair options."] },

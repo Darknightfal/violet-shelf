@@ -1,6 +1,6 @@
 {
   "name": "nyx",
-  "version": "1.1.4",
+  "version": "1.1.5",
   "private": true,
   "license": "MIT",
   "type": "module",
@@ -10,10 +10,17 @@
     "tauri:dev": "tauri dev",
     "tauri:build": "tauri build --no-bundle"
   },
+  "overrides": {
+    "hast-util-raw": "9.1.0"
+  },
   "dependencies": {
     "@tauri-apps/api": "^2.0.0",
     "react": "^19.0.0",
-    "react-dom": "^19.0.0"
+    "react-dom": "^19.0.0",
+    "react-markdown": "^10.1.0",
+    "rehype-raw": "^7.0.0",
+    "rehype-sanitize": "^6.0.0",
+    "remark-gfm": "^4.0.1"
   },
   "devDependencies": {
     "@tauri-apps/cli": "^2.0.0",

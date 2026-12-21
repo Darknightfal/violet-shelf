@@ -74,6 +74,24 @@ fn valid_id(value: &str) -> bool {
 }
 
 #[tauri::command]
+pub(crate) fn open_mod_link(url: String) -> Result<()> {
+    let parsed = reqwest::Url::parse(&url).map_err(|_| "Invalid link.")?;
+    if parsed.scheme() != "https" || parsed.port().is_some() || parsed.domain().is_none()
+        || !parsed.username().is_empty() || parsed.password().is_some() || url.len() > 2048 {
+        return Err("Only HTTPS web links are supported.".into());
+    }
+    crate::launchers::open_shell_target(parsed.as_str())
+}
+
+#[cfg(test)]
+#[test]
+#[ignore = "Requires the live catalogue"]
+fn territorial_rights_search() {
+    let page = tauri::async_runtime::block_on(browse_mods("Territorial Rights".into(), 0, vec![], None)).unwrap();
+    assert_eq!(page["mods"][0]["name"], "Territorial Rights");
+}
+
+#[tauri::command]
 pub(crate) async fn browse_mods(search: String, offset: u32, references: Vec<String>, tag: Option<String>) -> Result<Value> {
     if search.len() > 300 || offset > 100_000 || references.len() > 24 || !references.iter().all(|s| valid_id(s)) {
         return Err("Invalid mod search.".into());
@@ -85,7 +103,10 @@ pub(crate) async fn browse_mods(search: String, offset: u32, references: Vec<Str
             "satisfactory+" | "satisfactoryplus" | "sf+" | "sfp" | "sfplus" => {
                 filter["references"] = json!(["SatisfactoryPlus"]);
             }
-            _ => filter["search"] = json!(search.trim()),
+            _ => {
+                filter["order_by"] = json!("search");
+                filter["search"] = json!(search.trim());
+            }
         }
     }
     if !references.is_empty() { filter["references"] = json!(references); }
